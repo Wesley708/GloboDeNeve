@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import { roletaAudio } from './roletaAudio';
-import { createSnowflakeSpriteTexture } from './roletaTextures';
+import {
+  createSnowflakeSpriteTexture,
+  createSnowGlowSpriteTexture,
+  createSnowballTrailPuffTexture,
+  createStarSparkleTexture,
+} from './roletaTextures';
 import type { AnimatedActor } from './roletaCharacters';
 import {
   WHEEL_CENTER_Y,
@@ -44,6 +49,7 @@ export interface FirstPersonController {
   isActive: () => boolean;
   isMoving: () => boolean;
   resetPose: () => void;
+  getSpawnPose: () => { pos: THREE.Vector3; yaw: number; pitch: number };
   setKey: (code: string, down: boolean) => void;
   setMoveStick: (x: number, y: number) => void;
   triggerJump: () => void;
@@ -54,8 +60,19 @@ export interface FirstPersonController {
   dispose: () => void;
 }
 
+interface TrailHistoryPoint {
+  pos: THREE.Vector3;
+  time: number;
+}
+
 interface SnowballProjectile {
   mesh: THREE.Mesh;
+  glowSprite: THREE.Sprite;
+  ribbonMesh: THREE.Mesh;
+  ribbonGeo: THREE.BufferGeometry;
+  ribbonPosAttr: THREE.BufferAttribute;
+  ribbonUvAttr: THREE.BufferAttribute;
+  trailHistory: TrailHistoryPoint[];
   active: boolean;
   pos: THREE.Vector3;
   prevPos: THREE.Vector3;
@@ -63,8 +80,12 @@ interface SnowballProjectile {
   life: number;
 }
 
-const MAX_PROJECTILES = 10;
-const SPLASH_COUNT = 64;
+const MAX_PROJECTILES = 8;
+const TRAIL_MAX_POINTS = 15;
+const TRAIL_LIFETIME = 0.18;
+const TRAIL_PUFF_COUNT = 280;
+const SPARKLE_COUNT = 110;
+const SPLASH_COUNT = 128;
 const WHEEL_OUTER_RADIUS = WHEEL_RIM_RADIUS + 0.19 * WHEEL_SCALE;
 
 const _aimRaycaster = new THREE.Raycaster();
@@ -75,6 +96,10 @@ const _camForward = new THREE.Vector3();
 const _camRight = new THREE.Vector3();
 const _camUp = new THREE.Vector3();
 const _worldUp = new THREE.Vector3(0, 1, 0);
+const _vTemp = new THREE.Vector3();
+const _dir = new THREE.Vector3();
+const _toCam = new THREE.Vector3();
+const _side = new THREE.Vector3();
 
 export function createFirstPersonController(
   options: FirstPersonOptions
@@ -191,20 +216,113 @@ export function createFirstPersonController(
   heldSnowball.position.set(-0.015, 0.045, -0.075);
   mittenGroup.add(heldSnowball);
 
-  // --- 2. Projectile Snowball Pool (added directly to scene) ---
+  // --- 2. Projectile Snowball Pool with Glowing Halo & 3D Ribbon Trail ---
   const projGroup = new THREE.Group();
   projGroup.name = 'Bolas_De_Neve';
   scene.add(projGroup);
 
   const projGeo = track(new THREE.IcosahedronGeometry(0.115, 1));
+  const glowTex = track(createSnowGlowSpriteTexture());
+  const glowMat = track(
+    new THREE.SpriteMaterial({
+      map: glowTex,
+      color: 0xdbeafe,
+      transparent: true,
+      opacity: 0.76,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    })
+  );
+
+  // Shared luminous ribbon trail shader material (pure white core to frosted ice-cyan fringes)
+  const ribbonMat = track(
+    new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform float uTime;
+        varying vec2 vUv;
+
+        void main() {
+          // vUv.x: 0..1 across width, vUv.y: 0..1 along length (0=head, 1=tail)
+          float centerDist = abs(vUv.x - 0.5) * 2.0;
+          float widthFeather = clamp(1.0 - centerDist * centerDist, 0.0, 1.0);
+          float lengthFade = pow(clamp(1.0 - vUv.y, 0.0, 1.0), 1.25);
+          
+          // Crystalline shimmer wave traveling along wake
+          float shimmer = 0.90 + 0.10 * sin(vUv.y * 28.0 - uTime * 15.0);
+          
+          vec3 coreColor = vec3(1.0, 1.0, 1.0);
+          vec3 edgeColor = vec3(0.92, 0.97, 1.0);
+          vec3 col = mix(edgeColor, coreColor, pow(widthFeather, 1.5)) * shimmer;
+          
+          float alpha = widthFeather * lengthFade * 0.69;
+          if (alpha < 0.005) discard;
+          gl_FragColor = vec4(col, alpha);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+    })
+  );
+
+  // Pre-generate shared index pattern for quad strips
+  const ribbonIndices: number[] = [];
+  for (let j = 0; j < TRAIL_MAX_POINTS - 1; j++) {
+    const i0 = j * 2;
+    const i1 = j * 2 + 1;
+    const i2 = (j + 1) * 2;
+    const i3 = (j + 1) * 2 + 1;
+    ribbonIndices.push(i0, i1, i2);
+    ribbonIndices.push(i1, i3, i2);
+  }
+
   const projectiles: SnowballProjectile[] = [];
   for (let i = 0; i < MAX_PROJECTILES; i++) {
     const mesh = new THREE.Mesh(projGeo, snowballMat);
     mesh.visible = false;
     mesh.castShadow = true;
     projGroup.add(mesh);
+
+    // Glowing frosty halo sprite centered on snowball
+    const glowSprite = new THREE.Sprite(glowMat);
+    glowSprite.scale.set(0.44, 0.44, 0.44);
+    mesh.add(glowSprite);
+
+    // Dynamic ribbon mesh for smooth luminous vapor streamer
+    const ribbonGeo = track(new THREE.BufferGeometry());
+    const ribbonPositions = new Float32Array(TRAIL_MAX_POINTS * 2 * 3);
+    const ribbonUvs = new Float32Array(TRAIL_MAX_POINTS * 2 * 2);
+    const ribbonPosAttr = new THREE.BufferAttribute(ribbonPositions, 3);
+    const ribbonUvAttr = new THREE.BufferAttribute(ribbonUvs, 2);
+    ribbonGeo.setAttribute('position', ribbonPosAttr);
+    ribbonGeo.setAttribute('uv', ribbonUvAttr);
+    ribbonGeo.setIndex(ribbonIndices);
+    ribbonGeo.setDrawRange(0, 0);
+
+    const ribbonMesh = new THREE.Mesh(ribbonGeo, ribbonMat);
+    ribbonMesh.frustumCulled = false;
+    ribbonMesh.visible = false;
+    scene.add(ribbonMesh);
+
     projectiles.push({
       mesh,
+      glowSprite,
+      ribbonMesh,
+      ribbonGeo,
+      ribbonPosAttr,
+      ribbonUvAttr,
+      trailHistory: [],
       active: false,
       pos: new THREE.Vector3(),
       prevPos: new THREE.Vector3(),
@@ -213,7 +331,226 @@ export function createFirstPersonController(
     });
   }
 
-  // --- 3. Snow Impact Splash Burst Particle Pool ---
+  // --- 3. High-Density Powder Snow Mist Puffs (Wake Volumetrics) ---
+  const puffPositions = new Float32Array(TRAIL_PUFF_COUNT * 3);
+  const puffVelocities = new Float32Array(TRAIL_PUFF_COUNT * 3);
+  const puffColors = new Float32Array(TRAIL_PUFF_COUNT * 3);
+  const puffSizes = new Float32Array(TRAIL_PUFF_COUNT);
+  const puffAlphas = new Float32Array(TRAIL_PUFF_COUNT);
+  const puffLives = new Float32Array(TRAIL_PUFF_COUNT);
+  const puffMaxLives = new Float32Array(TRAIL_PUFF_COUNT);
+  const puffInitialSizes = new Float32Array(TRAIL_PUFF_COUNT);
+  const puffTargetSizes = new Float32Array(TRAIL_PUFF_COUNT);
+
+  for (let i = 0; i < TRAIL_PUFF_COUNT; i++) {
+    puffPositions[i * 3 + 1] = -999;
+    puffLives[i] = 0;
+    puffAlphas[i] = 0;
+    puffSizes[i] = 0.2;
+    puffColors[i * 3] = 1.0;
+    puffColors[i * 3 + 1] = 1.0;
+    puffColors[i * 3 + 2] = 1.0;
+  }
+
+  const puffGeo = track(new THREE.BufferGeometry());
+  const puffPosAttr = new THREE.BufferAttribute(puffPositions, 3);
+  const puffColAttr = new THREE.BufferAttribute(puffColors, 3);
+  const puffSizeAttr = new THREE.BufferAttribute(puffSizes, 1);
+  const puffAlphaAttr = new THREE.BufferAttribute(puffAlphas, 1);
+  puffGeo.setAttribute('position', puffPosAttr);
+  puffGeo.setAttribute('aColor', puffColAttr);
+  puffGeo.setAttribute('aSize', puffSizeAttr);
+  puffGeo.setAttribute('aAlpha', puffAlphaAttr);
+
+  const puffTex = track(createSnowballTrailPuffTexture());
+  const puffMat = track(
+    new THREE.ShaderMaterial({
+      uniforms: {
+        uMap: { value: puffTex },
+      },
+      vertexShader: `
+        attribute vec3 aColor;
+        attribute float aSize;
+        attribute float aAlpha;
+        varying float vAlpha;
+        varying vec3 vColor;
+        void main() {
+          vAlpha = aAlpha;
+          vColor = aColor;
+          vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+          gl_PointSize = aSize * (350.0 / -mvPosition.z);
+          gl_Position = projectionMatrix * mvPosition;
+        }
+      `,
+      fragmentShader: `
+        uniform sampler2D uMap;
+        varying float vAlpha;
+        varying vec3 vColor;
+        void main() {
+          vec4 tex = texture2D(uMap, gl_PointCoord);
+          float a = tex.a * vAlpha;
+          if (a < 0.005) discard;
+          vec3 baseCol = (length(vColor) > 0.1) ? vColor : vec3(1.0, 1.0, 1.0);
+          vec3 snowWhite = mix(baseCol, vec3(1.0, 1.0, 1.0), 0.72);
+          gl_FragColor = vec4(snowWhite, a);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.NormalBlending,
+    })
+  );
+  const puffPoints = new THREE.Points(puffGeo, puffMat);
+  puffPoints.frustumCulled = false;
+  scene.add(puffPoints);
+
+  let puffCursor = 0;
+  const spawnPuffParticle = (point: THREE.Vector3) => {
+    const idx = puffCursor;
+    puffCursor = (puffCursor + 1) % TRAIL_PUFF_COUNT;
+
+    const angle = Math.random() * Math.PI * 2;
+    const radius = Math.random() * 0.045;
+    puffPositions[idx * 3] = point.x + Math.cos(angle) * radius;
+    puffPositions[idx * 3 + 1] = point.y + (Math.random() - 0.5) * 0.05;
+    puffPositions[idx * 3 + 2] = point.z + Math.sin(angle) * radius;
+
+    const driftSpeed = 0.12 + Math.random() * 0.22;
+    puffVelocities[idx * 3] = Math.cos(angle) * driftSpeed;
+    puffVelocities[idx * 3 + 1] = 0.08 + Math.random() * 0.14;
+    puffVelocities[idx * 3 + 2] = Math.sin(angle) * driftSpeed;
+
+    puffColors[idx * 3] = 0.94 + Math.random() * 0.06;
+    puffColors[idx * 3 + 1] = 0.97 + Math.random() * 0.03;
+    puffColors[idx * 3 + 2] = 1.0;
+
+    const life = 0.45 + Math.random() * 0.18;
+    puffLives[idx] = life;
+    puffMaxLives[idx] = life;
+    puffInitialSizes[idx] = 0.13 + Math.random() * 0.04;
+    puffTargetSizes[idx] = 0.38 + Math.random() * 0.12;
+    puffSizes[idx] = puffInitialSizes[idx];
+    puffAlphas[idx] = 0.68;
+  };
+
+  // --- 4. Diamond Star Sparkles (Twinkling Ice Crystals) ---
+  const sparklePositions = new Float32Array(SPARKLE_COUNT * 3);
+  const sparkleVelocities = new Float32Array(SPARKLE_COUNT * 3);
+  const sparkleColors = new Float32Array(SPARKLE_COUNT * 3);
+  const sparkleSizes = new Float32Array(SPARKLE_COUNT);
+  const sparkleAlphas = new Float32Array(SPARKLE_COUNT);
+  const sparkleLives = new Float32Array(SPARKLE_COUNT);
+  const sparkleMaxLives = new Float32Array(SPARKLE_COUNT);
+  const sparkleInitialSizes = new Float32Array(SPARKLE_COUNT);
+  const sparkleTargetSizes = new Float32Array(SPARKLE_COUNT);
+
+  for (let i = 0; i < SPARKLE_COUNT; i++) {
+    sparklePositions[i * 3 + 1] = -999;
+    sparkleLives[i] = 0;
+    sparkleAlphas[i] = 0;
+    sparkleSizes[i] = 0.22;
+    sparkleColors[i * 3] = 1.0;
+    sparkleColors[i * 3 + 1] = 1.0;
+    sparkleColors[i * 3 + 2] = 1.0;
+  }
+
+  const sparkleGeo = track(new THREE.BufferGeometry());
+  const sparklePosAttr = new THREE.BufferAttribute(sparklePositions, 3);
+  const sparkleColAttr = new THREE.BufferAttribute(sparkleColors, 3);
+  const sparkleSizeAttr = new THREE.BufferAttribute(sparkleSizes, 1);
+  const sparkleAlphaAttr = new THREE.BufferAttribute(sparkleAlphas, 1);
+  sparkleGeo.setAttribute('position', sparklePosAttr);
+  sparkleGeo.setAttribute('aColor', sparkleColAttr);
+  sparkleGeo.setAttribute('aSize', sparkleSizeAttr);
+  sparkleGeo.setAttribute('aAlpha', sparkleAlphaAttr);
+
+  const sparkleTex = track(createStarSparkleTexture());
+  const sparkleMat = track(
+    new THREE.ShaderMaterial({
+      uniforms: {
+        uMap: { value: sparkleTex },
+      },
+      vertexShader: `
+        attribute vec3 aColor;
+        attribute float aSize;
+        attribute float aAlpha;
+        varying float vAlpha;
+        varying vec3 vColor;
+        void main() {
+          vAlpha = aAlpha;
+          vColor = aColor;
+          vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+          gl_PointSize = aSize * (360.0 / -mvPosition.z);
+          gl_Position = projectionMatrix * mvPosition;
+        }
+      `,
+      fragmentShader: `
+        uniform sampler2D uMap;
+        varying float vAlpha;
+        varying vec3 vColor;
+        void main() {
+          vec4 tex = texture2D(uMap, gl_PointCoord);
+          float a = tex.a * vAlpha;
+          if (a < 0.005) discard;
+          vec3 sparkCol = (length(vColor) > 0.1) ? vColor : vec3(1.0, 1.0, 1.0);
+          gl_FragColor = vec4(sparkCol * tex.rgb, a);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    })
+  );
+  const sparklePoints = new THREE.Points(sparkleGeo, sparkleMat);
+  sparklePoints.frustumCulled = false;
+  scene.add(sparklePoints);
+
+  let sparkleCursor = 0;
+  const spawnSparkleParticle = (point: THREE.Vector3) => {
+    const idx = sparkleCursor;
+    sparkleCursor = (sparkleCursor + 1) % SPARKLE_COUNT;
+
+    sparklePositions[idx * 3] = point.x + (Math.random() - 0.5) * 0.09;
+    sparklePositions[idx * 3 + 1] = point.y + (Math.random() - 0.5) * 0.09;
+    sparklePositions[idx * 3 + 2] = point.z + (Math.random() - 0.5) * 0.09;
+
+    sparkleVelocities[idx * 3] = (Math.random() - 0.5) * 0.16;
+    sparkleVelocities[idx * 3 + 1] = (Math.random() - 0.5) * 0.16;
+    sparkleVelocities[idx * 3 + 2] = (Math.random() - 0.5) * 0.16;
+
+    if (Math.random() < 0.3) {
+      sparkleColors[idx * 3] = 1.0;
+      sparkleColors[idx * 3 + 1] = 0.92;
+      sparkleColors[idx * 3 + 2] = 0.62;
+    } else {
+      sparkleColors[idx * 3] = 0.88;
+      sparkleColors[idx * 3 + 1] = 0.96;
+      sparkleColors[idx * 3 + 2] = 1.0;
+    }
+
+    const life = 0.34 + Math.random() * 0.16;
+    sparkleLives[idx] = life;
+    sparkleMaxLives[idx] = life;
+    sparkleInitialSizes[idx] = 0.18 + Math.random() * 0.08;
+    sparkleTargetSizes[idx] = 0.28 + Math.random() * 0.10;
+    sparkleSizes[idx] = sparkleInitialSizes[idx];
+    sparkleAlphas[idx] = 0.9;
+  };
+
+  const spawnTrailAlongSegment = (p0: THREE.Vector3, p1: THREE.Vector3) => {
+    const dist = p0.distanceTo(p1);
+    const steps = Math.max(3, Math.min(10, Math.ceil(dist / 0.065)));
+    for (let s = 1; s <= steps; s++) {
+      const t = s / steps;
+      _vTemp.copy(p0).lerp(p1, t);
+      spawnPuffParticle(_vTemp);
+      if (s % 2 === 0 || Math.random() < 0.35) {
+        spawnSparkleParticle(_vTemp);
+      }
+    }
+  };
+
+  // --- 5. Snow Impact Splash Burst Particle Pool ---
   const splashPositions = new Float32Array(SPLASH_COUNT * 3);
   const splashVelocities = new Float32Array(SPLASH_COUNT * 3);
   const splashColors = new Float32Array(SPLASH_COUNT * 3);
@@ -233,9 +570,9 @@ export function createFirstPersonController(
   const splashMat = track(
     new THREE.PointsMaterial({
       map: splashTex,
-      size: 0.34,
+      size: 0.36,
       transparent: true,
-      opacity: 0.92,
+      opacity: 0.94,
       vertexColors: true,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
@@ -247,7 +584,7 @@ export function createFirstPersonController(
 
   let splashCursor = 0;
   const spawnImpactSplash = (point: THREE.Vector3, isGoldHubHit: boolean) => {
-    const count = isGoldHubHit ? 22 : 12;
+    const count = isGoldHubHit ? 36 : 22;
     for (let k = 0; k < count; k++) {
       const idx = splashCursor;
       splashCursor = (splashCursor + 1) % SPLASH_COUNT;
@@ -257,53 +594,127 @@ export function createFirstPersonController(
       splashPositions[idx * 3 + 2] = point.z;
 
       const theta = Math.random() * Math.PI * 2;
-      const upSpeed = 1.4 + Math.random() * 3.8;
-      const radialSpeed = (isGoldHubHit ? 2.4 : 1.5) + Math.random() * 3.2;
+      const upSpeed = 1.6 + Math.random() * 4.2;
+      const radialSpeed = (isGoldHubHit ? 2.8 : 1.8) + Math.random() * 3.4;
       splashVelocities[idx * 3] = Math.cos(theta) * radialSpeed;
       splashVelocities[idx * 3 + 1] = upSpeed;
-      splashVelocities[idx * 3 + 2] = Math.sin(theta) * radialSpeed + (isGoldHubHit ? 1.8 : 0);
+      splashVelocities[idx * 3 + 2] = Math.sin(theta) * radialSpeed + (isGoldHubHit ? 1.6 : 0);
 
       if (isGoldHubHit && k % 2 === 0) {
         // Festive gold energy sparks mixed with snow burst
         splashColors[idx * 3] = 1.0;
-        splashColors[idx * 3 + 1] = 0.86;
-        splashColors[idx * 3 + 2] = 0.25;
+        splashColors[idx * 3 + 1] = 0.88;
+        splashColors[idx * 3 + 2] = 0.28;
       } else {
         splashColors[idx * 3] = 0.94;
         splashColors[idx * 3 + 1] = 0.98;
         splashColors[idx * 3 + 2] = 1.0;
       }
 
-      const maxLife = isGoldHubHit ? 0.65 : 0.42;
+      const maxLife = isGoldHubHit ? 0.7 : 0.48;
       splashLives[idx] = maxLife;
       splashMaxLives[idx] = maxLife;
     }
     (splashGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
     (splashGeo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
+
+    // Billow dense powder snow cloud on impact
+    const puffCount = isGoldHubHit ? 10 : 6;
+    for (let p = 0; p < puffCount; p++) {
+      spawnPuffParticle(point);
+    }
+    // Radiant crystalline sparkle flash
+    const sparkleBurst = isGoldHubHit ? 14 : 7;
+    for (let s = 0; s < sparkleBurst; s++) {
+      spawnSparkleParticle(point);
+    }
   };
 
-  const spawnTrailParticle = (point: THREE.Vector3) => {
-    const idx = splashCursor;
-    splashCursor = (splashCursor + 1) % SPLASH_COUNT;
+  const updateProjectileRibbon = (
+    sb: SnowballProjectile,
+    elapsed: number,
+    camPos: THREE.Vector3
+  ) => {
+    if (sb.active) {
+      if (sb.trailHistory.length === 0) {
+        sb.trailHistory.push({ pos: sb.pos.clone(), time: elapsed });
+      } else {
+        const lastPt = sb.trailHistory[0];
+        if (lastPt.pos.distanceTo(sb.pos) >= 0.038) {
+          sb.trailHistory.unshift({ pos: sb.pos.clone(), time: elapsed });
+        } else {
+          lastPt.pos.copy(sb.pos);
+          lastPt.time = elapsed;
+        }
+      }
+    }
 
-    splashPositions[idx * 3] = point.x + (Math.random() - 0.5) * 0.08;
-    splashPositions[idx * 3 + 1] = point.y + (Math.random() - 0.5) * 0.08;
-    splashPositions[idx * 3 + 2] = point.z + (Math.random() - 0.5) * 0.08;
+    // Prune points older than TRAIL_LIFETIME
+    while (
+      sb.trailHistory.length > 0 &&
+      elapsed - sb.trailHistory[sb.trailHistory.length - 1].time > TRAIL_LIFETIME
+    ) {
+      sb.trailHistory.pop();
+    }
+    if (sb.trailHistory.length > TRAIL_MAX_POINTS) {
+      sb.trailHistory.length = TRAIL_MAX_POINTS;
+    }
 
-    splashVelocities[idx * 3] = (Math.random() - 0.5) * 0.3;
-    splashVelocities[idx * 3 + 1] = 0.1 + Math.random() * 0.3;
-    splashVelocities[idx * 3 + 2] = (Math.random() - 0.5) * 0.3;
+    const count = sb.trailHistory.length;
+    if (count < 2) {
+      sb.ribbonMesh.visible = false;
+      sb.ribbonGeo.setDrawRange(0, 0);
+      return;
+    }
 
-    splashColors[idx * 3] = 0.82;
-    splashColors[idx * 3 + 1] = 0.94;
-    splashColors[idx * 3 + 2] = 1.0;
+    sb.ribbonMesh.visible = true;
 
-    const maxLife = 0.28;
-    splashLives[idx] = maxLife;
-    splashMaxLives[idx] = maxLife;
+    for (let j = 0; j < count; j++) {
+      const cur = sb.trailHistory[j];
+      const age = elapsed - cur.time;
+      const uAge = THREE.MathUtils.clamp(age / TRAIL_LIFETIME, 0, 1);
 
-    (splashGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
-    (splashGeo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
+      // Tangent vector
+      if (j === 0) {
+        _dir.subVectors(sb.trailHistory[0].pos, sb.trailHistory[1].pos);
+      } else if (j === count - 1) {
+        _dir.subVectors(sb.trailHistory[count - 2].pos, sb.trailHistory[count - 1].pos);
+      } else {
+        _dir.subVectors(sb.trailHistory[j - 1].pos, sb.trailHistory[j + 1].pos);
+      }
+      if (_dir.lengthSq() < 0.0001) _dir.set(0, 0, 1);
+      else _dir.normalize();
+
+      // Side vector orthogonal to camera ray
+      _toCam.subVectors(camPos, cur.pos);
+      _side.crossVectors(_dir, _toCam);
+      if (_side.lengthSq() < 0.0001) _side.copy(_camUp);
+      else _side.normalize();
+
+      // Width profile: ~0.15m at head, expands slightly, then smooth taper to 0
+      const profile = (1.0 - uAge) * (0.84 + 0.36 * Math.sin(uAge * Math.PI));
+      const halfW = 0.088 * Math.max(0, profile);
+
+      sb.ribbonPosAttr.setXYZ(
+        j * 2,
+        cur.pos.x + _side.x * halfW,
+        cur.pos.y + _side.y * halfW,
+        cur.pos.z + _side.z * halfW
+      );
+      sb.ribbonPosAttr.setXYZ(
+        j * 2 + 1,
+        cur.pos.x - _side.x * halfW,
+        cur.pos.y - _side.y * halfW,
+        cur.pos.z - _side.z * halfW
+      );
+
+      sb.ribbonUvAttr.setXY(j * 2, 0.0, uAge);
+      sb.ribbonUvAttr.setXY(j * 2 + 1, 1.0, uAge);
+    }
+
+    sb.ribbonGeo.setDrawRange(0, (count - 1) * 6);
+    sb.ribbonPosAttr.needsUpdate = true;
+    sb.ribbonUvAttr.needsUpdate = true;
   };
 
   // --- 4. Player Movement, Aim & Throw State ---
@@ -326,6 +737,7 @@ export function createFirstPersonController(
   let snowballReleased = false;
   let pendingAimX = 0;
   let pendingAimY = 0;
+  let handEnterProgress = 1;
 
   const keysDown = new Set<string>();
 
@@ -348,25 +760,27 @@ export function createFirstPersonController(
     const slot = projectiles.find((p) => !p.active) ?? projectiles[0];
     slot.active = true;
     slot.life = 2.6;
+    slot.trailHistory.length = 0;
 
     // Compute exact world aim target along camera ray
     _aimNdc.set(aimNdcX, aimNdcY);
     _aimRaycaster.setFromCamera(_aimNdc, camera);
-    _targetPos.copy(_aimRaycaster.ray.origin).addScaledVector(_aimRaycaster.ray.direction, 18);
+    _targetPos.copy(_aimRaycaster.ray.origin).addScaledVector(_aimRaycaster.ray.direction, 24);
 
-    // Spawn cleanly near the player's right winter mitten
+    // Spawn tightly aligned near the crosshair aim ray (subtle offset so it doesn't obscure the center dot)
     camera.getWorldDirection(_camForward);
     _camRight.crossVectors(_camForward, _worldUp).normalize();
     _camUp.crossVectors(_camRight, _camForward).normalize();
 
     _spawnPos
-      .copy(camera.position)
-      .addScaledVector(_camRight, 0.24)
-      .addScaledVector(_camUp, -0.18)
-      .addScaledVector(_camForward, 0.58);
+      .copy(_aimRaycaster.ray.origin)
+      .addScaledVector(_aimRaycaster.ray.direction, 0.72)
+      .addScaledVector(_camRight, 0.045)
+      .addScaledVector(_camUp, -0.045);
 
     slot.pos.copy(_spawnPos);
     slot.prevPos.copy(_spawnPos);
+    slot.trailHistory.push({ pos: _spawnPos.clone(), time: 0 });
 
     // Ballistic launch velocity with subtle gravity-lead upward compensation (+30% speed)
     slot.vel.subVectors(_targetPos, _spawnPos).normalize().multiplyScalar(33.0);
@@ -374,6 +788,7 @@ export function createFirstPersonController(
 
     slot.mesh.position.copy(slot.pos);
     slot.mesh.visible = true;
+    slot.glowSprite.visible = true;
     roletaAudio.playSnowballThrow();
   };
 
@@ -468,11 +883,13 @@ export function createFirstPersonController(
         velZ = 0;
         isGrounded = true;
         jumpQueued = false;
+        handEnterProgress = 0;
       } else {
         keysDown.clear();
         stickX = 0;
         stickY = 0;
         jumpQueued = false;
+        handEnterProgress = 0;
       }
     },
     isActive: () => active,
@@ -487,6 +904,11 @@ export function createFirstPersonController(
       keysDown.has('KeyD') ||
       keysDown.has('ArrowRight'),
     resetPose,
+    getSpawnPose: () => ({
+      pos: new THREE.Vector3(0, groundHeightAt(0, 11.4) + 1.64, 11.4),
+      yaw: 0,
+      pitch: 0.165,
+    }),
     setKey: (code: string, down: boolean) => {
       if (down) keysDown.add(code);
       else keysDown.delete(code);
@@ -662,17 +1084,27 @@ export function createFirstPersonController(
           }
         }
 
+        if (handEnterProgress < 1) {
+          handEnterProgress = Math.min(1, handEnterProgress + dt / 0.34);
+        }
+        const enterEase = 1 - Math.pow(1 - handEnterProgress, 3);
+        const raiseOffsetY = (1 - enterEase) * -0.32;
+        const raiseOffsetZ = (1 - enterEase) * 0.16;
+
         handGroup.position.set(
           restPos.x + idleSwayX + walkSwingX + animPosX,
-          restPos.y + idleSwayY + walkSwingY + animPosY,
-          restPos.z + animPosZ
+          restPos.y + idleSwayY + walkSwingY + animPosY + raiseOffsetY,
+          restPos.z + animPosZ + raiseOffsetZ
         );
-        handGroup.rotation.set(animRotX, animRotY, animRotZ);
+        handGroup.rotation.set(animRotX + (1 - enterEase) * 0.35, animRotY, animRotZ);
         heldSnowball.visible = heldScale > 0.02;
         heldSnowball.scale.setScalar(heldScale);
       } else {
         handPivot.visible = false;
       }
+
+      // Update uniform time on ribbon material
+      ribbonMat.uniforms.uTime.value = elapsed;
 
       // --- C. Step Snowball Projectiles & Wheel-Center Hit Detection ---
       for (let i = 0; i < projectiles.length; i++) {
@@ -690,10 +1122,11 @@ export function createFirstPersonController(
         sb.vel.y -= 11.2 * dt;
         sb.pos.addScaledVector(sb.vel, dt);
         sb.mesh.position.copy(sb.pos);
-        sb.mesh.rotation.x += 9 * dt;
-        sb.mesh.rotation.z += 6 * dt;
+        sb.mesh.rotation.x += 10.5 * dt;
+        sb.mesh.rotation.z += 7.2 * dt;
 
-        spawnTrailParticle(sb.pos);
+        // Continuous billowy powder snow mist and diamond star sparkles along the swept flight segment
+        spawnTrailAlongSegment(sb.prevPos, sb.pos);
 
         // 0. Check Gift Box & Golden Ticket 3D hitboxes -> Dismiss/close reveal!
         const giftHit = testGiftSnowballHit?.(sb.prevPos, sb.pos, 0.11);
@@ -751,9 +1184,10 @@ export function createFirstPersonController(
           const ay = actor.group.position.y;
           const isDeer = actor.kind === 'reindeer';
           const isOwl = actor.kind === 'owl';
-          const hitR = isDeer ? 1.15 : isOwl ? 0.68 : 0.62;
-          const hitH = isDeer ? 1.65 : isOwl ? 0.92 : 1.15;
-          const hitMinY = isOwl ? ay - 0.2 : ay - 0.15;
+          const isSmallWoodland = actor.kind === 'fox' || actor.kind === 'bunny';
+          const hitR = isDeer ? 1.15 : isSmallWoodland ? 0.72 : isOwl ? 0.68 : 0.62;
+          const hitH = isDeer ? 1.65 : isSmallWoodland ? 0.96 : isOwl ? 0.92 : 1.15;
+          const hitMinY = isOwl ? ay - 0.2 : ay - 0.18;
           const dist = Math.hypot(sb.pos.x - ax, sb.pos.z - az);
           if (dist < hitR && sb.pos.y >= hitMinY && sb.pos.y <= ay + hitH) {
             spawnImpactSplash(sb.pos, false);
@@ -838,7 +1272,77 @@ export function createFirstPersonController(
         }
       }
 
-      // --- D. Step Snow Splash Particles ---
+      // Update 3D camera-facing ribbon streamers (fades out active and post-hit trailing tails)
+      for (let i = 0; i < projectiles.length; i++) {
+        updateProjectileRibbon(projectiles[i], elapsed, camera.position);
+      }
+
+      // --- D. Step Powder Snow Mist Puffs ---
+      let anyPuffActive = false;
+      for (let i = 0; i < TRAIL_PUFF_COUNT; i++) {
+        if (puffLives[i] <= 0) continue;
+        anyPuffActive = true;
+        puffLives[i] = Math.max(0, puffLives[i] - dt);
+        if (puffLives[i] <= 0) {
+          puffPositions[i * 3 + 1] = -999;
+          puffAlphas[i] = 0;
+        } else {
+          puffVelocities[i * 3] *= Math.pow(0.2, dt);
+          puffVelocities[i * 3 + 1] = THREE.MathUtils.damp(puffVelocities[i * 3 + 1], 0.05, 3.5, dt);
+          puffVelocities[i * 3 + 2] *= Math.pow(0.2, dt);
+
+          puffPositions[i * 3] += puffVelocities[i * 3] * dt;
+          puffPositions[i * 3 + 1] += puffVelocities[i * 3 + 1] * dt;
+          puffPositions[i * 3 + 2] += puffVelocities[i * 3 + 2] * dt;
+
+          const prog = 1.0 - puffLives[i] / puffMaxLives[i];
+          puffSizes[i] = THREE.MathUtils.lerp(
+            puffInitialSizes[i],
+            puffTargetSizes[i],
+            Math.pow(prog, 0.65)
+          );
+          puffAlphas[i] = Math.sin(prog * Math.PI) * 0.72;
+        }
+      }
+      if (anyPuffActive) {
+        puffPosAttr.needsUpdate = true;
+        puffSizeAttr.needsUpdate = true;
+        puffAlphaAttr.needsUpdate = true;
+        puffColAttr.needsUpdate = true;
+      }
+
+      // --- E. Step Diamond Star Sparkles ---
+      let anySparkleActive = false;
+      for (let i = 0; i < SPARKLE_COUNT; i++) {
+        if (sparkleLives[i] <= 0) continue;
+        anySparkleActive = true;
+        sparkleLives[i] = Math.max(0, sparkleLives[i] - dt);
+        if (sparkleLives[i] <= 0) {
+          sparklePositions[i * 3 + 1] = -999;
+          sparkleAlphas[i] = 0;
+        } else {
+          sparklePositions[i * 3] += sparkleVelocities[i * 3] * dt;
+          sparklePositions[i * 3 + 1] += sparkleVelocities[i * 3 + 1] * dt;
+          sparklePositions[i * 3 + 2] += sparkleVelocities[i * 3 + 2] * dt;
+
+          const prog = 1.0 - sparkleLives[i] / sparkleMaxLives[i];
+          const twinkle = 0.45 + 0.55 * Math.sin(prog * 26.0);
+          sparkleAlphas[i] = Math.sin(prog * Math.PI) * twinkle * 0.92;
+          sparkleSizes[i] = THREE.MathUtils.lerp(
+            sparkleInitialSizes[i],
+            sparkleTargetSizes[i],
+            prog
+          );
+        }
+      }
+      if (anySparkleActive) {
+        sparklePosAttr.needsUpdate = true;
+        sparkleSizeAttr.needsUpdate = true;
+        sparkleAlphaAttr.needsUpdate = true;
+        sparkleColAttr.needsUpdate = true;
+      }
+
+      // --- F. Step Snow Impact Splash Particles ---
       let anySplashMoved = false;
       for (let i = 0; i < SPLASH_COUNT; i++) {
         if (splashLives[i] <= 0) continue;
@@ -862,6 +1366,11 @@ export function createFirstPersonController(
       camera.remove(handPivot);
       scene.remove(projGroup);
       scene.remove(splashPoints);
+      scene.remove(puffPoints);
+      scene.remove(sparklePoints);
+      for (let i = 0; i < projectiles.length; i++) {
+        scene.remove(projectiles[i].ribbonMesh);
+      }
       for (let i = 0; i < disposables.length; i++) {
         disposables[i].dispose();
       }

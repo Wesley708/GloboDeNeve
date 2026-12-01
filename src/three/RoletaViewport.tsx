@@ -89,9 +89,30 @@ export function detectHardwareCapabilities(): HardwareCapabilities {
     !window.matchMedia('(pointer: fine)').matches;
   const isMobileHardware = isMobileUa || (isTouchOnly && window.innerWidth < 1100);
 
-  const probe = document.createElement('canvas');
-  const gl = probe.getContext('webgl2') || probe.getContext('webgl');
-  if (!gl) {
+  let gpu = '';
+  let maxTexSize = 4096;
+  let hasGl = false;
+  try {
+    const probe = document.createElement('canvas');
+    probe.width = 1;
+    probe.height = 1;
+    const gl =
+      probe.getContext('webgl2', { failIfMajorPerformanceCaveat: false }) ||
+      probe.getContext('webgl', { failIfMajorPerformanceCaveat: false });
+    if (gl) {
+      hasGl = true;
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+      gpu = String(gl.getParameter(param) || '');
+      maxTexSize = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096);
+    }
+    probe.width = 0;
+    probe.height = 0;
+  } catch {
+    hasGl = false;
+  }
+
+  if (!hasGl) {
     cachedHardwareCapabilities = {
       isSoftwareGl: true,
       isLowEnd: true,
@@ -101,12 +122,6 @@ export function detectHardwareCapabilities(): HardwareCapabilities {
     };
     return cachedHardwareCapabilities;
   }
-
-  const ext = gl.getExtension('WEBGL_debug_renderer_info');
-  const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
-  const gpu = String(gl.getParameter(param) || '');
-  const maxTexSize = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096);
-  gl.getExtension('WEBGL_lose_context')?.loseContext();
 
   const cores = navigator.hardwareConcurrency || 4;
   const rawMemory = (navigator as unknown as { deviceMemory?: number }).deviceMemory;
@@ -127,7 +142,7 @@ export function detectHardwareCapabilities(): HardwareCapabilities {
 
   let recommendedQuality: RoletaQualityMode = 'medium';
 
-  if (!isSoftwareGl && !isMobileHardware && maxTexSize >= 4096) {
+  if (!isSoftwareGl && maxTexSize >= 4096) {
     if (strongDesktopGpu && cores >= 6 && (memoryGB === null || memoryGB >= 8)) {
       recommendedQuality = 'high';
     } else if (
@@ -176,12 +191,14 @@ interface RoletaViewportProps {
   winner?: WheelSlice | null;
   cameraMode?: RoletaCameraMode;
   qualityMode?: RoletaQualityMode;
+  lookSensitivity?: number;
   uiBlocked?: boolean;
   onSpinStart: () => void;
   onSpinComplete: (winner: WheelSlice) => void;
   onHubClick?: () => void;
   onDismissReveal?: () => void;
   onPointerLockChange?: (locked: boolean) => void;
+  onTransitionChange?: (transitioning: boolean) => void;
 }
 
 const OUTSIDE_CAMERA_VIEW: {
@@ -192,21 +209,24 @@ const OUTSIDE_CAMERA_VIEW: {
   target: [0, 14.5, 0],
 };
 
-const _targetCamPos = new THREE.Vector3();
-const _targetCamLook = new THREE.Vector3();
+const _transPos = new THREE.Vector3();
+const _transLookPos = new THREE.Vector3();
+const _transTanBehind = new THREE.Vector3();
+const _transTanAhead = new THREE.Vector3();
+const _transTurnDelta = new THREE.Vector3();
+const _transRight = new THREE.Vector3();
+const _transForwardZ = new THREE.Vector3(0, 0, 1);
+const _transForwardFallback = new THREE.Vector3(0, 0, -1);
+const _transStartQuat = new THREE.Quaternion();
+const _transMidQuat = new THREE.Quaternion();
+const _transEndQuat = new THREE.Quaternion();
+const _transCurQuat = new THREE.Quaternion();
+const _transRollQuat = new THREE.Quaternion();
+const _transLookMat = new THREE.Matrix4();
+const _transUp = new THREE.Vector3(0, 1, 0);
+const _globeWorldCenter = new THREE.Vector3();
 const _raycaster = new THREE.Raycaster();
 const _pointer = new THREE.Vector2();
-
-function detectSoftwareWebGL(): boolean {
-  const probe = document.createElement('canvas');
-  const gl = probe.getContext('webgl2');
-  if (!gl) return true;
-  const ext = gl.getExtension('WEBGL_debug_renderer_info');
-  const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
-  const gpu = String(gl.getParameter(param));
-  gl.getExtension('WEBGL_lose_context')?.loseContext();
-  return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
-}
 
 /** Smooth continuous snow ground height function with natural winter micro-contours */
 function groundHeightAt(x: number, z: number): number {
@@ -243,12 +263,14 @@ export const RoletaViewport = forwardRef<RoletaViewportHandle, RoletaViewportPro
       winner = null,
       cameraMode = 'outside',
       qualityMode = 'medium',
+      lookSensitivity = 1.0,
       uiBlocked = false,
       onSpinStart,
       onSpinComplete,
       onHubClick,
       onDismissReveal,
       onPointerLockChange,
+      onTransitionChange,
     },
     ref
   ) {
@@ -259,28 +281,33 @@ export const RoletaViewport = forwardRef<RoletaViewportHandle, RoletaViewportPro
     const winnerRef = useRef<WheelSlice | null>(winner);
     const cameraModeRef = useRef<RoletaCameraMode>(cameraMode);
     const qualityModeRef = useRef<RoletaQualityMode>(qualityMode);
+    const lookSensitivityRef = useRef<number>(lookSensitivity);
     const uiBlockedRef = useRef<boolean>(uiBlocked);
     const onSpinStartRef = useRef(onSpinStart);
     const onSpinCompleteRef = useRef(onSpinComplete);
     const onHubClickRef = useRef(onHubClick);
     const onDismissRevealRef = useRef(onDismissReveal);
     const onPointerLockChangeRef = useRef(onPointerLockChange);
+    const onTransitionChangeRef = useRef(onTransitionChange);
 
     slicesRef.current = slices;
     winnerRef.current = winner;
     cameraModeRef.current = cameraMode;
     qualityModeRef.current = qualityMode;
+    lookSensitivityRef.current = lookSensitivity;
     uiBlockedRef.current = uiBlocked;
     onSpinStartRef.current = onSpinStart;
     onSpinCompleteRef.current = onSpinComplete;
     onHubClickRef.current = onHubClick;
     onDismissRevealRef.current = onDismissReveal;
     onPointerLockChangeRef.current = onPointerLockChange;
+    onTransitionChangeRef.current = onTransitionChange;
 
     const actionsRef = useRef<{
       spin: () => void;
       setCameraMode: (mode: RoletaCameraMode) => void;
       setQualityMode: (mode: RoletaQualityMode) => void;
+      setLookSensitivity: (sens: number) => void;
       setUiBlocked: (blocked: boolean) => void;
       setFirstPersonKey: (code: string, down: boolean) => void;
       setFirstPersonMoveStick: (x: number, y: number) => void;
@@ -328,6 +355,10 @@ export const RoletaViewport = forwardRef<RoletaViewportHandle, RoletaViewportPro
     }, [qualityMode]);
 
     useEffect(() => {
+      actionsRef.current?.setLookSensitivity(lookSensitivity);
+    }, [lookSensitivity]);
+
+    useEffect(() => {
       actionsRef.current?.setUiBlocked(uiBlocked);
     }, [uiBlocked]);
 
@@ -335,24 +366,36 @@ export const RoletaViewport = forwardRef<RoletaViewportHandle, RoletaViewportPro
       const container = mountRef.current;
       if (!container) return;
 
-      const hw = detectHardwareCapabilities();
-      const isSoftwareGl = hw.isSoftwareGl;
+      const isSoftwareGl = detectHardwareCapabilities().isSoftwareGl;
       const effectiveTier: RoletaQualityMode = isSoftwareGl ? 'medium' : qualityMode;
       const isLow = effectiveTier !== 'high';
       const highPixelRatio =
         typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 1.5) : 1;
       const targetPixelRatio = isLow ? 1.0 : highPixelRatio;
 
-      let renderer: THREE.WebGLRenderer;
+      let maybeRenderer: THREE.WebGLRenderer | null = null;
       try {
-        renderer = new THREE.WebGLRenderer({
+        maybeRenderer = new THREE.WebGLRenderer({
           antialias: !isSoftwareGl && !isLow,
           powerPreference: 'high-performance',
         });
       } catch {
-        setWebglError('Não foi possível inicializar o contexto WebGL2 neste navegador.');
+        try {
+          maybeRenderer = new THREE.WebGLRenderer({
+            antialias: false,
+            powerPreference: 'default',
+            failIfMajorPerformanceCaveat: false,
+          });
+        } catch {
+          maybeRenderer = null;
+        }
+      }
+
+      if (!maybeRenderer) {
+        setWebglError('Não foi possível inicializar o contexto WebGL neste navegador.');
         return;
       }
+      const renderer: THREE.WebGLRenderer = maybeRenderer;
 
       const width = container.clientWidth || window.innerWidth;
       const height = container.clientHeight || window.innerHeight;
@@ -371,12 +414,22 @@ export const RoletaViewport = forwardRef<RoletaViewportHandle, RoletaViewportPro
       renderer.domElement.style.outline = 'none';
       container.appendChild(renderer.domElement);
 
+      let contextLost = false;
       const onContextLost = (e: Event) => {
         e.preventDefault();
+        contextLost = true;
+        cancelAnimationFrame(frameId);
+        clearTimeout(frameId);
         setWebglError('Contexto WebGL perdido. Recarregue a página para restaurar a cena 3D.');
       };
       const onContextRestored = () => {
+        contextLost = false;
         setWebglError(null);
+        lastTime = performance.now();
+        if (!disposed) {
+          if (isSoftwareGl) afterDraw(tick);
+          else frameId = requestAnimationFrame(tick);
+        }
       };
       renderer.domElement.addEventListener('webglcontextlost', onContextLost);
       renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
@@ -387,7 +440,15 @@ export const RoletaViewport = forwardRef<RoletaViewportHandle, RoletaViewportPro
       scene.background = skyColor;
       scene.fog = new THREE.Fog(0x071923, 135.0, 270.0);
 
-      const camera = new THREE.PerspectiveCamera(42, width / height, 0.1, 400);
+      const computeResponsiveFov = (w: number, h: number) =>
+        w < h ? Math.min(62, 42 * Math.pow(h / Math.max(1, w), 0.32)) : 42;
+      let baseCameraFov = computeResponsiveFov(width, height);
+      const camera = new THREE.PerspectiveCamera(
+        baseCameraFov,
+        width / height,
+        0.1,
+        400
+      );
       camera.position.set(0, 3.65, 10.45);
       scene.add(camera);
 
@@ -402,6 +463,7 @@ export const RoletaViewport = forwardRef<RoletaViewportHandle, RoletaViewportPro
       controls.target.set(0, 3.4, 0);
       controls.enableDamping = !isSoftwareGl;
       controls.dampingFactor = 0.06;
+      controls.rotateSpeed = lookSensitivityRef.current;
       controls.enablePan = false;
       controls.minDistance = 5.2;
       controls.maxDistance = 126.0;
@@ -1909,6 +1971,7 @@ export const RoletaViewport = forwardRef<RoletaViewportHandle, RoletaViewportPro
         'red',
         'silver',
       ];
+      const foxGroupToActor = new Map<THREE.Object3D, AnimatedActor>();
       for (const [foxIdx, spec] of foxSpecs.entries()) {
         const [fx, fz] = spec.waypoints[0];
         const [nx, nz] = spec.waypoints[1];
@@ -1922,7 +1985,7 @@ export const RoletaViewport = forwardRef<RoletaViewportHandle, RoletaViewportPro
         fox.group.rotation.y = ry;
         dioramaGroup.add(fox.group);
         markSpot(fx, fz, 2.0);
-        animatedActors.push({
+        const foxActor: AnimatedActor = {
           group: fox.group,
           bodyGroup: fox.bodyGroup,
           foxNeck: fox.neckGroup,
@@ -1940,7 +2003,9 @@ export const RoletaViewport = forwardRef<RoletaViewportHandle, RoletaViewportPro
           wanderTimer: spec.startWalk ? 6.2 + (spec.phase % 2.4) : 2.1 + (spec.phase % 1.8),
           walkSpeed: spec.startWalk ? 1.4 : 0,
           gaitPhase: spec.phase * 2.1,
-        });
+        };
+        animatedActors.push(foxActor);
+        foxGroupToActor.set(fox.group, foxActor);
       }
 
       const bunnySpecs: Array<{
@@ -2049,6 +2114,7 @@ export const RoletaViewport = forwardRef<RoletaViewportHandle, RoletaViewportPro
         'brown',
         'silver',
       ];
+      const bunnyGroupToActor = new Map<THREE.Object3D, AnimatedActor>();
       for (const [bunnyIdx, spec] of bunnySpecs.entries()) {
         const [bx, bz] = spec.waypoints[0];
         const [nx, nz] = spec.waypoints[1];
@@ -2062,7 +2128,7 @@ export const RoletaViewport = forwardRef<RoletaViewportHandle, RoletaViewportPro
         bunny.group.rotation.y = ry;
         dioramaGroup.add(bunny.group);
         markSpot(bx, bz, 2.0);
-        animatedActors.push({
+        const bunnyActor: AnimatedActor = {
           group: bunny.group,
           bodyGroup: bunny.bodyGroup,
           headGroup: bunny.headGroup,
@@ -2082,7 +2148,9 @@ export const RoletaViewport = forwardRef<RoletaViewportHandle, RoletaViewportPro
           wanderTimer: spec.startWalk ? 4.8 + (spec.phase % 2.2) : 1.9 + (spec.phase % 1.9),
           walkSpeed: spec.startWalk ? 1.1 : 0,
           gaitPhase: spec.phase * 1.9,
-        });
+        };
+        animatedActors.push(bunnyActor);
+        bunnyGroupToActor.set(bunny.group, bunnyActor);
       }
 
       const [cabinGateRX, cabinGateRZ] = cabinToWorld(1.6, 4.2);
@@ -2244,9 +2312,15 @@ export const RoletaViewport = forwardRef<RoletaViewportHandle, RoletaViewportPro
         } else if (actor.kind === 'reindeer') {
           const sp = computeSpatialActorAudio(actor, 2.1, 11.0);
           if (!sp) return;
+          const deerPitchMul = 0.86 + ((Math.abs(actor.phase) * 1.19) % 1) * 0.28;
           if (isReaction) {
-            roletaAudio.playReindeerSound(sp.pan, sp.vol, 'snort');
-            roletaAudio.playReindeerSound(sp.pan, sp.vol, 'jingle');
+            roletaAudio.playReindeerSound(
+              sp.pan,
+              sp.vol,
+              Math.random() < 0.52 ? 'snort' : 'grunt',
+              deerPitchMul
+            );
+            roletaAudio.playReindeerSound(sp.pan, sp.vol * 0.9, 'jingle', deerPitchMul);
             return;
           }
           const variant =
@@ -2256,10 +2330,10 @@ export const RoletaViewport = forwardRef<RoletaViewportHandle, RoletaViewportPro
                 : 'snort'
               : actor.idleMode === 'shake'
                 ? 'jingle'
-                : Math.random() < 0.6
+                : Math.random() < 0.58
                   ? 'snort'
                   : 'grunt';
-          roletaAudio.playReindeerSound(sp.pan, sp.vol, variant);
+          roletaAudio.playReindeerSound(sp.pan, sp.vol, variant, deerPitchMul);
         } else if (actor.kind === 'fox') {
           const sp = computeSpatialActorAudio(actor, 1.9, 9.5);
           if (!sp) return;
@@ -2404,6 +2478,44 @@ export const RoletaViewport = forwardRef<RoletaViewportHandle, RoletaViewportPro
         }
       };
 
+      const triggerWildlifeFlee = (animal: AnimatedActor) => {
+        animal.extraBounce = 1.0;
+        animal.wildlifeStartleTimer = 0.28;
+        animal.wildlifeFleeTimer = 5.0;
+        roletaAudio.unlock();
+        triggerActorSoundNow(animal, true);
+        const ax = animal.group.position.x;
+        const az = animal.group.position.z;
+        const awayXRaw = ax - camera.position.x;
+        const awayZRaw = az - camera.position.z;
+        const awayLen = Math.hypot(awayXRaw, awayZRaw);
+        const awayX = awayLen > 0.001 ? awayXRaw / awayLen : Math.sin(animal.group.rotation.y);
+        const awayZ = awayLen > 0.001 ? awayZRaw / awayLen : Math.cos(animal.group.rotation.y);
+        spawnDeerHoofDust(ax, animal.baseY, az, awayX, awayZ, isLow ? 3 : 5);
+
+        const waypoints = animal.wanderWaypoints;
+        if (waypoints && waypoints.length > 1) {
+          animal.wanderState = 'walk';
+          let bestIdx = ((animal.wanderIndex ?? 0) + 1) % waypoints.length;
+          let bestScore = -Infinity;
+          for (let i = 0; i < waypoints.length; i++) {
+            const [wx, wz] = waypoints[i];
+            const dx = wx - ax;
+            const dz = wz - az;
+            const d = Math.hypot(dx, dz);
+            if (d < 3.0) continue;
+            const dot = (dx / d) * awayX + (dz / d) * awayZ;
+            const score = dot * 2.4 + Math.min(d, 14) * 0.08;
+            if (score > bestScore) {
+              bestScore = score;
+              bestIdx = i;
+            }
+          }
+          animal.wanderIndex = bestIdx;
+          animal.wanderTimer = 8.5;
+        }
+      };
+
       // --- Dense Yet Breathable 360-Degree Pine Forest (5 Instanced Rings out to Horizon) ---
       const pineArchetypes = [
         createPineArchetype(11),
@@ -2517,7 +2629,7 @@ export const RoletaViewport = forwardRef<RoletaViewportHandle, RoletaViewportPro
       };
 
       const applyTreeWindShader = (mat: THREE.Material) => {
-        mat.customProgramCacheKey = () => 'pine-wind-v1';
+        mat.customProgramCacheKey = () => 'pine-wind-v2';
         mat.onBeforeCompile = (shader) => {
           shader.uniforms.uWindTime = treeWindUniforms.uWindTime;
           shader.uniforms.uGustTime = treeWindUniforms.uGustTime;
@@ -2543,33 +2655,47 @@ uniform float uWhipZ;`
 #ifdef USE_INSTANCING
   vec2 treeWorldXZ = instanceMatrix[3].xz;
   float treeHash = fract(sin(dot(treeWorldXZ, vec2(12.9898, 78.233))) * 43758.5453) * 6.283185;
-  float heightNorm = clamp(transformed.y / 5.1, 0.0, 1.15);
-  float bendCurve = pow(heightNorm, 1.45);
 
-  float wavePhase = dot(treeWorldXZ, vec2(0.19, 0.14)) - uWindTime * 1.35 + treeHash * 0.25;
-  float gustEnvelope = 0.68 + 0.32 * sin(dot(treeWorldXZ, vec2(0.08, -0.06)) - uGustTime * 0.9);
-  float mainSway = sin(wavePhase) * 0.145 * gustEnvelope + 0.045 * gustEnvelope;
-  float crossSway = cos(wavePhase * 0.72 + treeHash) * 0.065;
+  // Stiff rooted base below y=0.35, smooth Euler-Bernoulli cantilever beam bend up the pine spine
+  float uH = clamp((transformed.y - 0.35) / 4.91, 0.0, 1.0);
+  float bendF = uH * uH * (1.5 - 0.5 * uH);
+  float bendSlopeY = (3.0 * uH - 1.5 * uH * uH) / 4.91;
 
-  float branchOut = smoothstep(0.22, 1.5, length(transformed.xz));
-  float tipFlutter = sin(uWindTime * 3.1 + transformed.y * 1.7 + treeHash * 1.7) * 0.032 * branchOut;
+  // Slow, cohesive valley breeze with rolling gusts (eliminates rubbery gelatin ripples)
+  float gustField = 0.58 + 0.42 * sin(dot(treeWorldXZ, vec2(0.09, -0.06)) - uGustTime * 0.68 + treeHash * 0.2);
+  float swayMain =
+    sin(dot(treeWorldXZ, vec2(0.13, 0.08)) - uWindTime * 0.88 + treeHash * 0.45) * 0.072 +
+    cos(uWindTime * 0.52 + treeHash * 1.3) * 0.024 +
+    0.022;
+  float swayCross =
+    sin(uWindTime * 0.66 + treeHash * 2.1 + dot(treeWorldXZ, vec2(-0.07, 0.11))) * 0.028 +
+    cos(uWindTime * 0.41 + treeHash * 0.7) * 0.012;
 
   float worldRLen = length(treeWorldXZ);
   vec2 tangDir = worldRLen > 0.1 ? vec2(-treeWorldXZ.y, treeWorldXZ.x) / worldRLen : vec2(1.0, 0.0);
-  float shakeFlutter = sin(uWindTime * 6.8 + treeHash * 2.3 + transformed.y * 0.9) * uShakeSwirl * 0.19;
-  vec2 worldDeltaXZ =
-    (vec2(0.86, 0.51) * (mainSway + tipFlutter) + vec2(-0.51, 0.86) * crossSway) * uWindStrength +
-    tangDir * (uShakeSwirl * 0.22 + shakeFlutter) +
+  float swirlCycle = 0.65 + 0.35 * sin(uWindTime * 1.45 + treeHash * 1.7);
+  vec2 tipWorldXZ =
+    (vec2(0.86, 0.51) * (swayMain * gustField) + vec2(-0.51, 0.86) * (swayCross * gustField)) * uWindStrength +
+    tangDir * (uShakeSwirl * 0.14 * swirlCycle) +
     vec2(uWhipX, uWhipZ);
-
-  worldDeltaXZ *= bendCurve;
-  float bendDrop = dot(worldDeltaXZ, worldDeltaXZ) * 0.045;
 
   vec2 col0 = instanceMatrix[0].xz;
   vec2 col2 = instanceMatrix[2].xz;
   float invS2 = 1.0 / max(0.01, dot(col0, col0));
-  transformed.xz += vec2(dot(worldDeltaXZ, col0), dot(worldDeltaXZ, col2)) * invS2;
-  transformed.y -= bendDrop;
+  vec2 tipLocalXZ = vec2(dot(tipWorldXZ, col0), dot(tipWorldXZ, col2)) * invS2;
+
+  vec2 localDispXZ = tipLocalXZ * bendF;
+  vec2 localTiltXZ = tipLocalXZ * bendSlopeY;
+
+  // Rotate each branch whorl rigidly with trunk curvature so boughs stay woody instead of shearing
+  float tiltDrop = dot(localTiltXZ, transformed.xz);
+  float arcDrop = 0.5 * dot(localDispXZ, localDispXZ) / max(0.8, transformed.y);
+  float radialOuter = smoothstep(0.42, 1.55, length(transformed.xz));
+  float boughBreath = sin(uWindTime * 1.25 + treeHash) * 0.008 * radialOuter * gustField * uWindStrength;
+
+  transformed.xz += localDispXZ;
+  transformed.y -= (tiltDrop + arcDrop);
+  transformed.y += boughBreath;
 #endif`
             );
         };
@@ -2787,9 +2913,10 @@ uniform float uWhipZ;`
       }
       const snowGeo = new THREE.BufferGeometry();
       snowGeo.setAttribute('position', new THREE.BufferAttribute(snowPositions, 3));
+      const snowBaseSize = 0.31;
       const snowPointsMat = new THREE.PointsMaterial({
         map: snowFlakeTex,
-        size: 0.31,
+        size: snowBaseSize,
         transparent: true,
         opacity: 0.85,
         depthWrite: false,
@@ -2931,9 +3058,7 @@ uniform float uWhipZ;`
         spawnElfSnowPuff(elf, 6);
       };
 
-      if (!isSoftwareGl) {
-        renderer.compile(scene, camera);
-      }
+      // Let visible shaders compile naturally on first draw to prevent single-frame GPU watchdog stalls
 
       // Spin Physics + Elf Crank Windup + Clapper Spring + Camera Damping State
       let wheelAngle = 0;
@@ -2946,7 +3071,45 @@ uniform float uWhipZ;`
 
       let clapperAngle = 0;
       let clapperVel = 0;
-      let cameraTransitioning = false;
+      let activeTargetCameraMode: RoletaCameraMode = cameraModeRef.current;
+      let outsideVisualBlend = cameraModeRef.current === 'outside' ? 1 : 0;
+      let lastGlassInsideState = cameraModeRef.current === 'firstPerson';
+
+      const domeTransition: {
+        active: boolean;
+        targetMode: RoletaCameraMode;
+        elapsed: number;
+        duration: number;
+        curve: THREE.CatmullRomCurve3 | null;
+        lookCurve: THREE.CatmullRomCurve3 | null;
+        startQuat: THREE.Quaternion;
+        endQuat: THREE.Quaternion;
+        midLookTarget: THREE.Vector3;
+        startWheelScale: number;
+        targetWheelScale: number;
+        startOutsideVisual: number;
+        targetOutsideVisual: number;
+      } = {
+        active: false,
+        targetMode: cameraModeRef.current,
+        elapsed: 0,
+        duration: 1.65,
+        curve: null,
+        lookCurve: null,
+        startQuat: new THREE.Quaternion(),
+        endQuat: new THREE.Quaternion(),
+        midLookTarget: new THREE.Vector3(0, 5.0, 0),
+        startWheelScale: currentWheelScale,
+        targetWheelScale: currentWheelScale,
+        startOutsideVisual: outsideVisualBlend,
+        targetOutsideVisual: outsideVisualBlend,
+      };
+
+      const setDomeTransitionActive = (next: boolean) => {
+        if (domeTransition.active === next) return;
+        domeTransition.active = next;
+        onTransitionChangeRef.current?.(next);
+      };
 
       let frameId = 0;
       let frameCount = 0;
@@ -2962,7 +3125,7 @@ uniform float uWhipZ;`
       };
 
       const handleControlsStart = () => {
-        cameraTransitioning = false;
+        if (domeTransition.active) return;
       };
       controls.addEventListener('start', handleControlsStart);
 
@@ -3099,18 +3262,12 @@ uniform float uWhipZ;`
             triggerElfSnowballReaction(actor);
             return;
           }
+          if (actor.kind === 'fox' || actor.kind === 'bunny') {
+            triggerWildlifeFlee(actor);
+            return;
+          }
           actor.extraBounce = 1.0;
           triggerActorSoundNow(actor, true);
-          if (
-            (actor.kind === 'fox' || actor.kind === 'bunny') &&
-            actor.wanderWaypoints &&
-            actor.wanderWaypoints.length > 1
-          ) {
-            actor.wanderState = 'walk';
-            actor.wanderIndex =
-              ((actor.wanderIndex ?? 0) + 1) % actor.wanderWaypoints.length;
-            actor.wanderTimer = 5.2;
-          }
         },
         onHitSceneObject: (hitObj) => {
           const hitElf = findActorInMap(hitObj, elfGroupToActor);
@@ -3126,6 +3283,16 @@ uniform float uWhipZ;`
           const hitDeer = findActorInMap(hitObj, reindeerGroupToActor);
           if (hitDeer) {
             triggerReindeerGallop(hitDeer);
+            return;
+          }
+          const hitFox = findActorInMap(hitObj, foxGroupToActor);
+          if (hitFox) {
+            triggerWildlifeFlee(hitFox);
+            return;
+          }
+          const hitBunny = findActorInMap(hitObj, bunnyGroupToActor);
+          if (hitBunny) {
+            triggerWildlifeFlee(hitBunny);
           }
         },
       });
@@ -3146,7 +3313,7 @@ uniform float uWhipZ;`
 
       const onPointerDown = (e: PointerEvent) => {
         roletaAudio.unlock();
-        if (uiBlockedRef.current) return;
+        if (uiBlockedRef.current || domeTransition.active) return;
         if (isScreenRevealOpen()) {
           if (firstPerson.isActive()) {
             if (e.button === 0 && e.pointerType !== 'touch') {
@@ -3230,8 +3397,8 @@ uniform float uWhipZ;`
           pointerNdcX = ((e.clientX - rect.left) / rect.width) * 2 - 1;
           pointerNdcY = -((e.clientY - rect.top) / rect.height) * 2 + 1;
         }
-        if (uiBlockedRef.current) {
-          renderer.domElement.style.cursor = '';
+        if (uiBlockedRef.current || domeTransition.active) {
+          renderer.domElement.style.cursor = domeTransition.active ? 'default' : '';
           isDraggingLook = false;
           isDragShaking = false;
           return;
@@ -3239,8 +3406,9 @@ uniform float uWhipZ;`
 
         if (firstPerson.isActive()) {
           const isLocked = document.pointerLockElement === renderer.domElement;
+          const sens = lookSensitivityRef.current;
           if (isLocked) {
-            firstPerson.applyLookDelta(e.movementX, e.movementY);
+            firstPerson.applyLookDelta(e.movementX * sens, e.movementY * sens);
             renderer.domElement.style.cursor = isScreenRevealOpen() ? 'pointer' : 'crosshair';
           } else if (
             e.pointerType === 'touch' &&
@@ -3250,7 +3418,7 @@ uniform float uWhipZ;`
             const dx = e.clientX - lastDragPos.x;
             const dy = e.clientY - lastDragPos.y;
             lastDragPos = { x: e.clientX, y: e.clientY };
-            firstPerson.applyLookDelta(dx * 1.4, dy * 1.4);
+            firstPerson.applyLookDelta(dx * 1.65 * sens, dy * 1.65 * sens);
             renderer.domElement.style.cursor = 'default';
           } else {
             // Unlocked desktop mouse: DO NOT rotate screen; keep standard cursor
@@ -3281,7 +3449,7 @@ uniform float uWhipZ;`
           return;
         }
 
-        if (isPointerDown) return;
+        if (isPointerDown || e.pointerType === 'touch') return;
         const now = performance.now();
         if (now - lastHoverCheck < 110) return;
         lastHoverCheck = now;
@@ -3335,7 +3503,7 @@ uniform float uWhipZ;`
           return;
         }
         isPointerDown = false;
-        if (uiBlockedRef.current) return;
+        if (uiBlockedRef.current || domeTransition.active) return;
         const dx = e.clientX - pointerDown.x;
         const dy = e.clientY - pointerDown.y;
         if (dx * dx + dy * dy > 25) return;
@@ -3448,21 +3616,29 @@ uniform float uWhipZ;`
         const w = container.clientWidth;
         const h = container.clientHeight;
         if (w <= 0 || h <= 0) return;
+        baseCameraFov = computeResponsiveFov(w, h);
+        camera.fov = domeTransition.active ? camera.fov : baseCameraFov;
         camera.aspect = w / h;
         camera.updateProjectionMatrix();
         renderer.setSize(w, h);
         const modeNow = isSoftwareGl ? 'medium' : qualityModeRef.current;
         const nextPr = modeNow === 'medium' ? 1.0 : highPixelRatio;
         renderer.setPixelRatio(nextPr);
+        auroraSky.setPixelRatio(nextPr);
       });
       resizeObserver.observe(container);
 
       function afterDraw(cb: () => void) {
+        if (disposed || contextLost) return;
         const gl = renderer.getContext() as WebGL2RenderingContext;
+        if (!gl || gl.isContextLost() || typeof gl.fenceSync !== 'function') {
+          frameId = window.setTimeout(cb, 80);
+          return;
+        }
         const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
         gl.flush();
         const poll = () => {
-          if (disposed) {
+          if (disposed || contextLost || gl.isContextLost()) {
             if (sync) gl.deleteSync(sync);
             return;
           }
@@ -3790,14 +3966,14 @@ uniform float uWhipZ;`
       };
 
       function tick() {
-        if (disposed) return;
+        if (disposed || contextLost) return;
 
         const now = performance.now();
         const isLowMode = qualityModeRef.current !== 'high' || isSoftwareGl;
         if (uiBlockedRef.current) {
           frameCount++;
           keyLight.shadow.autoUpdate = false;
-          if (frameCount % 2 === 1 && !cameraTransitioning) {
+          if (frameCount % 2 === 1 && !domeTransition.active) {
             lastTime = now;
             if (isSoftwareGl) afterDraw(tick);
             else frameId = requestAnimationFrame(tick);
@@ -3809,11 +3985,15 @@ uniform float uWhipZ;`
         totalElapsed += dt;
 
         // Smoothly adapt wheel scale between inside village (1.0x) and outside snow globe view (5.85x)
-        const targetWheelScale =
-          cameraModeRef.current === 'outside' ? OUTSIDE_WHEEL_SCALE : INSIDE_WHEEL_SCALE;
-        if (Math.abs(currentWheelScale - targetWheelScale) > 0.001) {
-          currentWheelScale = THREE.MathUtils.damp(currentWheelScale, targetWheelScale, 6.0, dt);
-          wheelRig.setScale(currentWheelScale);
+        if (!domeTransition.active) {
+          const targetWheelScale =
+            cameraModeRef.current === 'outside' ? OUTSIDE_WHEEL_SCALE : INSIDE_WHEEL_SCALE;
+          if (Math.abs(currentWheelScale - targetWheelScale) > 0.001) {
+            currentWheelScale = THREE.MathUtils.damp(currentWheelScale, targetWheelScale, 6.0, dt);
+            wheelRig.setScale(currentWheelScale);
+          }
+          const targetOutVisual = cameraModeRef.current === 'outside' ? 1 : 0;
+          outsideVisualBlend = THREE.MathUtils.damp(outsideVisualBlend, targetOutVisual, 6.0, dt);
         }
 
         // 1. Elf-cranked windup -> wheel spin integration & peg-clapper spring collision
@@ -5138,8 +5318,8 @@ uniform float uWhipZ;`
                 blinkCycle < 0.16 ? Math.sin((blinkCycle / 0.16) * Math.PI) : 0,
                 hitWinceAmt
               );
-              const openLid = isCelebrating || (isInteracting && interactStyle === 'laugh') ? -0.44 : -0.58;
-              const lidRot = THREE.MathUtils.lerp(openLid, 0.36, blinkAmt);
+              const openLid = isCelebrating || (isInteracting && interactStyle === 'laugh') ? -0.46 : -0.62;
+              const lidRot = THREE.MathUtils.lerp(openLid, 0.42, blinkAmt);
               actor.leftEyelid.rotation.x = lidRot;
               actor.rightEyelid.rotation.x = lidRot;
             }
@@ -5186,10 +5366,12 @@ uniform float uWhipZ;`
                 if (roletaAudio.isReady()) {
                   const sp = computeSpatialActorAudio(actor, 2.2, 13.0);
                   if (sp) {
+                    const deerPitchMul = 0.86 + ((Math.abs(actor.phase) * 1.19) % 1) * 0.28;
                     roletaAudio.playReindeerSound(
                       sp.pan,
                       Math.min(1, sp.vol * 0.92),
-                      Math.random() < 0.78 ? 'jingle' : 'snort'
+                      Math.random() < 0.78 ? 'jingle' : 'snort',
+                      deerPitchMul
                     );
                   }
                 }
@@ -5591,6 +5773,20 @@ uniform float uWhipZ;`
           } else if (actor.kind === 'snowman') {
             actor.group.rotation.z = Math.sin(t * 0.5) * 0.03;
           } else if (actor.kind === 'fox') {
+            if ((actor.wildlifeStartleTimer ?? 0) > 0) {
+              actor.wildlifeStartleTimer = Math.max(0, (actor.wildlifeStartleTimer ?? 0) - dt);
+            }
+            if ((actor.wildlifeFleeTimer ?? 0) > 0) {
+              actor.wildlifeFleeTimer = Math.max(0, (actor.wildlifeFleeTimer ?? 0) - dt);
+            }
+            const isFleeing = (actor.wildlifeFleeTimer ?? 0) > 0;
+            const startleProgress =
+              (actor.wildlifeStartleTimer ?? 0) > 0
+                ? 1 - (actor.wildlifeStartleTimer ?? 0) / 0.28
+                : 0;
+            const startleArc =
+              (actor.wildlifeStartleTimer ?? 0) > 0 ? Math.sin(startleProgress * Math.PI) : 0;
+
             const waypoints = actor.wanderWaypoints;
             let curSpeed = actor.walkSpeed ?? 0;
 
@@ -5602,15 +5798,30 @@ uniform float uWhipZ;`
               const dz = tz - actor.group.position.z;
               const dist = Math.hypot(dx, dz);
 
-              if (actor.wanderState === 'walk') {
-                if (dist < 0.48 || (actor.wanderTimer ?? 0) <= 0) {
-                  // Arrived at clearing or finished prowl -> pause to sniff/scan
-                  actor.wanderState = 'idle';
-                  actor.wanderTimer = 2.6 + ((actor.phase * 1.4) % 2.2);
+              if (actor.wanderState === 'walk' || isFleeing) {
+                actor.wanderState = 'walk';
+                const arriveDist = isFleeing ? 0.78 : 0.48;
+                if (dist < arriveDist || (actor.wanderTimer ?? 0) <= 0) {
+                  if (isFleeing) {
+                    // Keep bolting across waypoints continuously while startled
+                    actor.wanderIndex = (targetIdx + 1) % waypoints.length;
+                    actor.wanderTimer = 7.5;
+                  } else {
+                    actor.wanderState = 'idle';
+                    actor.wanderTimer = 2.6 + ((actor.phase * 1.4) % 2.2);
+                  }
                 } else {
-                  const targetSpeed = (actor.extraBounce ?? 0) > 0.1 ? 2.65 : 1.85;
-                  curSpeed = THREE.MathUtils.damp(curSpeed, targetSpeed, 6.2, dt);
-                  stepWoodlandMover(actor, tx, tz, curSpeed, 5.6, dt);
+                  const startleSlowFactor =
+                    (actor.wildlifeStartleTimer ?? 0) > 0.16 ? 0.4 : 1.0;
+                  const targetSpeed = isFleeing
+                    ? 4.65 * startleSlowFactor
+                    : (actor.extraBounce ?? 0) > 0.1
+                      ? 2.65
+                      : 1.85;
+                  const accelDamp = isFleeing ? 9.5 : 6.2;
+                  const turnRate = isFleeing ? 8.6 : 5.6;
+                  curSpeed = THREE.MathUtils.damp(curSpeed, targetSpeed, accelDamp, dt);
+                  stepWoodlandMover(actor, tx, tz, curSpeed, turnRate, dt);
                 }
               } else {
                 curSpeed = THREE.MathUtils.damp(curSpeed, 0, 8.0, dt);
@@ -5627,9 +5838,37 @@ uniform float uWhipZ;`
             }
 
             actor.walkSpeed = curSpeed;
+            const fleeBlend = THREE.MathUtils.damp(
+              actor.wildlifeFleeBlend ?? 0,
+              isFleeing ? 1 : 0,
+              isFleeing ? 10 : 5,
+              dt
+            );
+            actor.wildlifeFleeBlend = fleeBlend;
+
             const moveBlend = Math.min(1, curSpeed / 1.55);
-            actor.gaitPhase = (actor.gaitPhase ?? actor.phase) + curSpeed * 6.4 * dt;
+            const prevGp = actor.gaitPhase ?? actor.phase;
+            const cadenceRate = THREE.MathUtils.lerp(6.4, 5.2, fleeBlend);
+            actor.gaitPhase = prevGp + curSpeed * cadenceRate * dt;
             const gp = actor.gaitPhase;
+
+            // Emit powdery paw snow kick-ups on bounding strides when startled
+            if (fleeBlend > 0.45 && curSpeed > 2.6) {
+              const prevBeat = Math.floor(prevGp / (Math.PI * 0.75));
+              const curBeat = Math.floor(gp / (Math.PI * 0.75));
+              if (curBeat !== prevBeat) {
+                const fX = Math.sin(actor.group.rotation.y);
+                const fZ = Math.cos(actor.group.rotation.y);
+                spawnDeerHoofDust(
+                  actor.group.position.x,
+                  actor.baseY,
+                  actor.group.position.z,
+                  fX,
+                  fZ,
+                  1
+                );
+              }
+            }
 
             // Terrain slope pitch alignment
             const fwdX = Math.sin(actor.group.rotation.y);
@@ -5644,26 +5883,33 @@ uniform float uWhipZ;`
             );
             const slopePitch = THREE.MathUtils.clamp(-Math.atan2(hAhead - hBack, 0.7), -0.24, 0.24);
 
-            actor.group.position.y = THREE.MathUtils.damp(actor.group.position.y, actor.baseY, 18, dt);
+            actor.group.position.y = THREE.MathUtils.damp(
+              actor.group.position.y,
+              actor.baseY + startleArc * 0.22,
+              22,
+              dt
+            );
 
             const foxClock = totalElapsed * 1.35 + actor.phase * 2.3;
             const idleCycle = foxClock % 7.0;
-            const isSniffing = !isCheering && moveBlend < 0.2 && idleCycle < 3.4;
+            const isSniffing = !isCheering && !isFleeing && moveBlend < 0.2 && idleCycle < 3.4;
             const sniffDip = isSniffing
               ? THREE.MathUtils.smoothstep(Math.sin((idleCycle / 3.4) * Math.PI), 0.0, 0.45)
               : 0;
 
-            // Horizontal quadruped spine with crisp trot suspension & breathing
+            // Horizontal quadruped spine with crisp trot/gallop suspension & shock flinch
             if (actor.bodyGroup) {
               const breathe = Math.sin(foxClock * 1.8);
-              const trotBobY = Math.abs(Math.sin(gp * 2)) * 0.028 * moveBlend;
+              const trotBobY =
+                Math.abs(Math.sin(gp * 2)) * THREE.MathUtils.lerp(0.028, 0.085, fleeBlend) * moveBlend;
               const cheerBounceY = isCheering && moveBlend < 0.2
                 ? Math.abs(Math.sin(totalElapsed * 6.5 + actor.phase)) * 0.045
                 : 0;
               const targetBodyX =
                 slopePitch +
-                Math.sin(gp * 2) * 0.045 * moveBlend +
-                sniffDip * 0.14 * (1 - moveBlend);
+                Math.sin(gp * 2) * THREE.MathUtils.lerp(0.045, 0.135, fleeBlend) * moveBlend +
+                sniffDip * 0.14 * (1 - moveBlend) -
+                startleArc * 0.24;
 
               actor.bodyGroup.position.y = THREE.MathUtils.damp(
                 actor.bodyGroup.position.y,
@@ -5673,82 +5919,86 @@ uniform float uWhipZ;`
               );
               actor.bodyGroup.scale.y = 1.0 + breathe * 0.018 * (1 - moveBlend);
               actor.bodyGroup.scale.x = 1.0 - breathe * 0.01 * (1 - moveBlend);
-              actor.bodyGroup.rotation.x = THREE.MathUtils.damp(actor.bodyGroup.rotation.x, targetBodyX, 12, dt);
+              actor.bodyGroup.rotation.x = THREE.MathUtils.damp(actor.bodyGroup.rotation.x, targetBodyX, 14, dt);
               actor.bodyGroup.rotation.z = THREE.MathUtils.damp(
                 actor.bodyGroup.rotation.z,
-                Math.sin(gp) * 0.038 * moveBlend,
+                Math.sin(gp) * THREE.MathUtils.lerp(0.038, 0.065, fleeBlend) * moveBlend,
                 12,
                 dt
               );
             }
 
-            // Articulated 2-joint quadruped trot (diagonal FL/BR & FR/BL + knee/hock swing flexion)
+            // Articulated 2-joint quadruped trot -> frantic bounding gallop when fleeing
             if (actor.foxLegs) {
               const flP = gp;
-              const brP = gp + 0.35;
-              const frP = gp + Math.PI;
-              const blP = gp + Math.PI + 0.35;
+              const brP = gp + THREE.MathUtils.lerp(0.35, 0.65, fleeBlend);
+              const frP = gp + THREE.MathUtils.lerp(Math.PI, 0.48, fleeBlend);
+              const blP = gp + Math.PI + THREE.MathUtils.lerp(0.35, 0.55, fleeBlend);
 
-              const evalFrontHip = (p: number) => -Math.cos(p) * 0.50;
-              const evalFrontKnee = (p: number) => Math.max(0, -Math.sin(p)) * 0.74;
-              const evalHindHip = (p: number) => -Math.cos(p) * 0.46;
-              const evalHindHock = (p: number) => -Math.max(0, -Math.sin(p)) * 0.64;
+              const strideAmp = 1 + fleeBlend * 0.44;
+              const evalFrontHip = (p: number) => -Math.cos(p) * 0.5 * strideAmp;
+              const evalFrontKnee = (p: number) =>
+                Math.max(0, -Math.sin(p)) * (0.74 + fleeBlend * 0.38);
+              const evalHindHip = (p: number) => -Math.cos(p) * 0.46 * strideAmp;
+              const evalHindHock = (p: number) =>
+                -Math.max(0, -Math.sin(p)) * (0.64 + fleeBlend * 0.32);
 
               const idleFrontSpread = sniffDip * 0.12 * (1 - moveBlend);
+              const legDamp = fleeBlend > 0.2 ? 22 : 16;
               actor.foxLegs.fl.upper.rotation.x = THREE.MathUtils.damp(
                 actor.foxLegs.fl.upper.rotation.x,
                 THREE.MathUtils.lerp(-idleFrontSpread, evalFrontHip(flP), moveBlend),
-                16,
+                legDamp,
                 dt
               );
               actor.foxLegs.fr.upper.rotation.x = THREE.MathUtils.damp(
                 actor.foxLegs.fr.upper.rotation.x,
                 THREE.MathUtils.lerp(-idleFrontSpread * 0.5, evalFrontHip(frP), moveBlend),
-                16,
+                legDamp,
                 dt
               );
               actor.foxLegs.bl.upper.rotation.x = THREE.MathUtils.damp(
                 actor.foxLegs.bl.upper.rotation.x,
                 evalHindHip(blP) * moveBlend,
-                16,
+                legDamp,
                 dt
               );
               actor.foxLegs.br.upper.rotation.x = THREE.MathUtils.damp(
                 actor.foxLegs.br.upper.rotation.x,
                 evalHindHip(brP) * moveBlend,
-                16,
+                legDamp,
                 dt
               );
 
               actor.foxLegs.fl.lower.rotation.x = THREE.MathUtils.damp(
                 actor.foxLegs.fl.lower.rotation.x,
                 evalFrontKnee(flP) * moveBlend,
-                18,
+                legDamp + 2,
                 dt
               );
               actor.foxLegs.fr.lower.rotation.x = THREE.MathUtils.damp(
                 actor.foxLegs.fr.lower.rotation.x,
                 evalFrontKnee(frP) * moveBlend,
-                18,
+                legDamp + 2,
                 dt
               );
               actor.foxLegs.bl.lower.rotation.x = THREE.MathUtils.damp(
                 actor.foxLegs.bl.lower.rotation.x,
                 evalHindHock(blP) * moveBlend,
-                18,
+                legDamp + 2,
                 dt
               );
               actor.foxLegs.br.lower.rotation.x = THREE.MathUtils.damp(
                 actor.foxLegs.br.lower.rotation.x,
                 evalHindHock(brP) * moveBlend,
-                18,
+                legDamp + 2,
                 dt
               );
             }
 
-            // Articulated neck & head: steady trail tracking while trotting, curious sniffing/cocking when idle
+            // Articulated neck & head: lean forward sleekly while bolting, shock jerk on impact
             const idleHeadYaw = isCheering
-              ? Math.sin(totalElapsed * 3.5 + actor.phase) * 0.20
+              ? Math.sin(totalElapsed * 3.5 + actor.phase) * 0.2
               : Math.sin(foxClock * 0.65) * 0.36 + Math.sin(foxClock * 1.4) * 0.14;
             const idleHeadRoll = isSniffing
               ? Math.sin(foxClock * 2.1) * 0.14
@@ -5756,13 +6006,14 @@ uniform float uWhipZ;`
 
             if (actor.foxNeck) {
               const idleNeckX = isCheering
-                ? -0.10 + Math.sin(totalElapsed * 6.5 + actor.phase) * 0.05
+                ? -0.1 + Math.sin(totalElapsed * 6.5 + actor.phase) * 0.05
                 : sniffDip * 0.56 + Math.sin(foxClock * 1.2) * 0.04;
-              const trotNeckX = 0.08 + Math.sin(gp * 2 - 0.4) * 0.06;
+              const trotNeckX =
+                0.08 + fleeBlend * 0.26 + Math.sin(gp * 2 - 0.4) * (0.06 + fleeBlend * 0.06);
               actor.foxNeck.rotation.x = THREE.MathUtils.damp(
                 actor.foxNeck.rotation.x,
-                THREE.MathUtils.lerp(idleNeckX, trotNeckX, moveBlend),
-                12,
+                THREE.MathUtils.lerp(idleNeckX, trotNeckX, moveBlend) - startleArc * 0.22,
+                14,
                 dt
               );
               actor.foxNeck.rotation.y = THREE.MathUtils.damp(
@@ -5777,7 +6028,8 @@ uniform float uWhipZ;`
               const idleHeadX = isCheering
                 ? -0.14 + Math.sin(totalElapsed * 7.0 + actor.phase) * 0.06
                 : sniffDip * (0.24 + Math.sin(totalElapsed * 7.5 + actor.phase) * 0.08) - 0.04;
-              const trotHeadX = -0.09 - Math.sin(gp * 2 - 0.4) * 0.05;
+              const trotHeadX =
+                -0.09 - fleeBlend * 0.18 - Math.sin(gp * 2 - 0.4) * 0.05;
 
               actor.headGroup.rotation.y = THREE.MathUtils.damp(
                 actor.headGroup.rotation.y,
@@ -5787,8 +6039,8 @@ uniform float uWhipZ;`
               );
               actor.headGroup.rotation.x = THREE.MathUtils.damp(
                 actor.headGroup.rotation.x,
-                THREE.MathUtils.lerp(idleHeadX, trotHeadX, moveBlend),
-                13,
+                THREE.MathUtils.lerp(idleHeadX, trotHeadX, moveBlend) + startleArc * 0.16,
+                14,
                 dt
               );
               actor.headGroup.rotation.z = THREE.MathUtils.damp(
@@ -5799,19 +6051,19 @@ uniform float uWhipZ;`
               );
             }
 
-            // Streaming fluffy brush tail swish
+            // Streaming fluffy brush tail swish (flattened straight back while bolting)
             if (actor.tailGroup) {
-              const tailWagSpeed = isCheering ? 12.0 : 2.6 + moveBlend * 4.4;
-              const tailWagAmp = isCheering ? 0.44 : 0.22 + moveBlend * 0.14;
+              const tailWagSpeed = isCheering ? 12.0 : 2.6 + moveBlend * 4.4 + fleeBlend * 4.0;
+              const tailWagAmp = isCheering ? 0.44 : (0.22 + moveBlend * 0.14) * (1 - fleeBlend * 0.4);
               const tailSwish = Math.sin(totalElapsed * tailWagSpeed + actor.phase) * tailWagAmp;
               const tailLift = isCheering
                 ? 0.28 + Math.sin(totalElapsed * 9.0) * 0.08
                 : THREE.MathUtils.lerp(
                     0.06 + Math.cos(foxClock * 1.6) * 0.06,
-                    0.16 + Math.sin(gp * 2) * 0.07,
+                    THREE.MathUtils.lerp(0.16, -0.16, fleeBlend) + Math.sin(gp * 2) * 0.07,
                     moveBlend
                   );
-              actor.tailGroup.rotation.x = THREE.MathUtils.damp(actor.tailGroup.rotation.x, tailLift, 10, dt);
+              actor.tailGroup.rotation.x = THREE.MathUtils.damp(actor.tailGroup.rotation.x, tailLift, 12, dt);
               actor.tailGroup.rotation.y = THREE.MathUtils.damp(actor.tailGroup.rotation.y, tailSwish, 12, dt);
               actor.tailGroup.rotation.z = THREE.MathUtils.damp(
                 actor.tailGroup.rotation.z,
@@ -5821,18 +6073,44 @@ uniform float uWhipZ;`
               );
             }
 
-            // Independent ear twitches and alert perking
+            // Independent ear twitches & pinned-back startled ears when fleeing
             if (actor.leftEar && actor.rightEar) {
               const flickL = Math.pow(Math.max(0, Math.sin(totalElapsed * 2.1 + actor.phase * 3.7)), 16);
               const flickR = Math.pow(Math.max(0, Math.sin(totalElapsed * 1.8 + actor.phase * 2.3)), 16);
               const earAlert = isCheering || moveBlend > 0.3 ? 0.12 : 0;
 
-              actor.leftEar.rotation.z = 0.26 - earAlert + flickL * 0.22 + Math.sin(foxClock * 1.2) * 0.05;
-              actor.rightEar.rotation.z = -0.26 + earAlert - flickR * 0.22 - Math.sin(foxClock * 1.4) * 0.05;
-              actor.leftEar.rotation.x = 0.1 - earAlert * 0.5 + flickL * 0.15;
-              actor.rightEar.rotation.x = 0.1 - earAlert * 0.5 + flickR * 0.15;
+              actor.leftEar.rotation.z =
+                0.26 - earAlert + fleeBlend * 0.14 + flickL * 0.22 + Math.sin(foxClock * 1.2) * 0.05;
+              actor.rightEar.rotation.z =
+                -0.26 + earAlert - fleeBlend * 0.14 - flickR * 0.22 - Math.sin(foxClock * 1.4) * 0.05;
+              actor.leftEar.rotation.x =
+                0.1 - earAlert * 0.5 - fleeBlend * 0.42 + startleArc * 0.18 + flickL * 0.15;
+              actor.rightEar.rotation.x =
+                0.1 - earAlert * 0.5 - fleeBlend * 0.42 + startleArc * 0.18 + flickR * 0.15;
             }
           } else if (actor.kind === 'bunny') {
+            if ((actor.wildlifeStartleTimer ?? 0) > 0) {
+              actor.wildlifeStartleTimer = Math.max(0, (actor.wildlifeStartleTimer ?? 0) - dt);
+            }
+            if ((actor.wildlifeFleeTimer ?? 0) > 0) {
+              actor.wildlifeFleeTimer = Math.max(0, (actor.wildlifeFleeTimer ?? 0) - dt);
+            }
+            const isFleeing = (actor.wildlifeFleeTimer ?? 0) > 0;
+            const startleProgress =
+              (actor.wildlifeStartleTimer ?? 0) > 0
+                ? 1 - (actor.wildlifeStartleTimer ?? 0) / 0.28
+                : 0;
+            const startleArc =
+              (actor.wildlifeStartleTimer ?? 0) > 0 ? Math.sin(startleProgress * Math.PI) : 0;
+
+            const fleeBlend = THREE.MathUtils.damp(
+              actor.wildlifeFleeBlend ?? 0,
+              isFleeing ? 1 : 0,
+              isFleeing ? 11 : 5.5,
+              dt
+            );
+            actor.wildlifeFleeBlend = fleeBlend;
+
             const bPhase = actor.phase * 3.1;
             const waypoints = actor.wanderWaypoints;
             let curSpeed = actor.walkSpeed ?? 0;
@@ -5857,28 +6135,54 @@ uniform float uWhipZ;`
               const dz = tz - actor.group.position.z;
               const dist = Math.hypot(dx, dz);
 
-              if (actor.wanderState === 'walk') {
-                if (dist < 0.45 || (actor.wanderTimer ?? 0) <= 0) {
-                  actor.wanderState = 'idle';
-                  actor.wanderTimer = 2.6 + ((actor.phase * 1.5) % 2.4);
+              if (actor.wanderState === 'walk' || isFleeing) {
+                actor.wanderState = 'walk';
+                const arriveDist = isFleeing ? 0.72 : 0.45;
+                if (dist < arriveDist || (actor.wanderTimer ?? 0) <= 0) {
+                  if (isFleeing) {
+                    // Keep hopping rapidly between glade waypoints until calm
+                    actor.wanderIndex = (targetIdx + 1) % waypoints.length;
+                    actor.wanderTimer = 7.0;
+                  } else {
+                    actor.wanderState = 'idle';
+                    actor.wanderTimer = 2.6 + ((actor.phase * 1.5) % 2.4);
+                  }
                 } else {
-                  const startled = (actor.extraBounce ?? 0) > 0.1;
-                  const hopRate = startled ? 2.45 : 1.85;
-                  actor.gaitPhase = (actor.gaitPhase ?? actor.phase) + dt * hopRate;
+                  const hopRate = THREE.MathUtils.lerp(1.85, 3.45, fleeBlend);
+                  const prevGp = actor.gaitPhase ?? actor.phase;
+                  actor.gaitPhase = prevGp + dt * hopRate;
                   const hopPhase = actor.gaitPhase % 1.0;
-                  const baseHopSpeed = startled ? 2.45 : 1.72;
-                  const maxHopH = startled ? 0.34 : 0.26;
+                  const startleSlowFactor =
+                    (actor.wildlifeStartleTimer ?? 0) > 0.16 ? 0.38 : 1.0;
+                  const baseHopSpeed =
+                    THREE.MathUtils.lerp(1.72, 4.15, fleeBlend) * startleSlowFactor;
+                  const maxHopH = THREE.MathUtils.lerp(0.26, 0.44, fleeBlend);
+                  const turnRate = THREE.MathUtils.lerp(7.0, 10.5, fleeBlend);
+
+                  // Kick up snow puffs on panicked hind-leg launch
+                  if (fleeBlend > 0.4 && Math.floor(prevGp) !== Math.floor(actor.gaitPhase)) {
+                    const fX = Math.sin(actor.group.rotation.y);
+                    const fZ = Math.cos(actor.group.rotation.y);
+                    spawnDeerHoofDust(
+                      actor.group.position.x,
+                      actor.baseY,
+                      actor.group.position.z,
+                      fX,
+                      fZ,
+                      1
+                    );
+                  }
 
                   if (hopPhase < 0.18) {
                     // Phase A: Explosive hind takeoff push
                     const u = hopPhase / 0.18;
                     const pushCurve = Math.sin(u * Math.PI * 0.5);
-                    curSpeed = THREE.MathUtils.damp(curSpeed, baseHopSpeed * (0.45 + 0.95 * pushCurve), 16, dt);
+                    curSpeed = THREE.MathUtils.damp(curSpeed, baseHopSpeed * (0.45 + 0.95 * pushCurve), 18, dt);
 
                     targetHopY = pushCurve * 0.08;
                     targetBodyRotX = -0.34 * pushCurve;
                     targetBodyScaleY = 1.0 + 0.06 * pushCurve;
-                    targetBodyScaleZ = 1.0 + 0.10 * pushCurve;
+                    targetBodyScaleZ = 1.0 + 0.1 * pushCurve;
                     targetHindRotX = 0.88 * pushCurve;
                     targetFootRotX = 0.55 * pushCurve;
                     targetFrontLeftX = -0.45 * pushCurve;
@@ -5888,31 +6192,31 @@ uniform float uWhipZ;`
                     // Phase B: Airborne stretch & arc apex
                     const u = (hopPhase - 0.18) / 0.34;
                     const apexSin = Math.sin(u * Math.PI);
-                    curSpeed = THREE.MathUtils.damp(curSpeed, baseHopSpeed * (1.25 + 0.35 * apexSin), 14, dt);
+                    curSpeed = THREE.MathUtils.damp(curSpeed, baseHopSpeed * (1.25 + 0.35 * apexSin), 16, dt);
 
                     targetHopY = 0.08 + apexSin * (maxHopH - 0.08);
                     targetBodyRotX = THREE.MathUtils.lerp(-0.32, 0.16, u);
                     targetBodyScaleY = 0.94;
-                    targetBodyScaleZ = 1.18;
+                    targetBodyScaleZ = 1.18 + fleeBlend * 0.1;
                     targetHindRotX = THREE.MathUtils.lerp(0.92, 0.65, u);
                     targetFootRotX = THREE.MathUtils.lerp(0.52, 0.32, u);
                     targetFrontLeftX = -0.68;
-                    targetFrontRightX = -0.60;
-                    targetHeadRotX = -0.10;
+                    targetFrontRightX = -0.6;
+                    targetHeadRotX = -0.1;
                   } else if (hopPhase < 0.76) {
                     // Phase C: Tuck hind legs forward under belly & reach front paws to snow
                     const u = (hopPhase - 0.52) / 0.24;
-                    curSpeed = THREE.MathUtils.damp(curSpeed, baseHopSpeed * (1.1 - 0.55 * u), 14, dt);
+                    curSpeed = THREE.MathUtils.damp(curSpeed, baseHopSpeed * (1.1 - 0.55 * u), 16, dt);
 
                     targetHopY = Math.max(0, (1 - u) * (maxHopH * 0.78));
-                    targetBodyRotX = THREE.MathUtils.lerp(0.20, 0.08, u);
+                    targetBodyRotX = THREE.MathUtils.lerp(0.2, 0.08, u);
                     targetBodyScaleY = 0.96;
                     targetBodyScaleZ = THREE.MathUtils.lerp(1.14, 1.04, u);
                     targetHindRotX = THREE.MathUtils.lerp(0.65, -0.54, u);
                     targetFootRotX = THREE.MathUtils.lerp(0.32, 0.36, u);
                     targetFrontLeftX = THREE.MathUtils.lerp(-0.52, 0.32, u);
                     targetFrontRightX = THREE.MathUtils.lerp(-0.46, 0.28, u);
-                    targetHeadRotX = THREE.MathUtils.lerp(-0.08, 0.10, u);
+                    targetHeadRotX = THREE.MathUtils.lerp(-0.08, 0.1, u);
                   } else {
                     // Phase D: Cushioned landing compression & coil for next spring
                     const u = (hopPhase - 0.76) / 0.24;
@@ -5921,7 +6225,7 @@ uniform float uWhipZ;`
                     targetHopY = 0;
                     targetBodyRotX = 0.08 * (1 - u);
                     targetBodyScaleY = 0.86 + u * 0.12;
-                    targetBodyScaleZ = 1.12 - u * 0.10;
+                    targetBodyScaleZ = 1.12 - u * 0.1;
                     targetHindRotX = -0.45 * (1 - u * 0.5);
                     targetFootRotX = 0.32 * (1 - u * 0.4);
                     targetFrontLeftX = 0.36 * (1 - u * 0.3);
@@ -5929,7 +6233,7 @@ uniform float uWhipZ;`
                     targetHeadRotX = 0.06 * (1 - u);
                   }
 
-                  stepWoodlandMover(actor, tx, tz, curSpeed, 7.0, dt);
+                  stepWoodlandMover(actor, tx, tz, curSpeed, turnRate, dt);
                 }
               } else {
                 curSpeed = THREE.MathUtils.damp(curSpeed, 0, 12, dt);
@@ -5962,7 +6266,7 @@ uniform float uWhipZ;`
               actor.tailGroup.rotation.z = tailWiggle;
             }
 
-            if (!isMoving) {
+            if (!isMoving && !isFleeing) {
               const cycleTime = (totalElapsed * 0.85 + bPhase) % 7.2;
               if (isCheering) {
                 const cheerHopT = (totalElapsed * 4.2 + bPhase) % 1.0;
@@ -5979,12 +6283,12 @@ uniform float uWhipZ;`
               } else if (cycleTime < 2.2) {
                 // Whisker & face grooming with alternating front paws
                 const groomT = totalElapsed * 11.5 + bPhase;
-                targetBodyRotX = -0.20;
+                targetBodyRotX = -0.2;
                 targetHopY = 0.015;
                 targetBodyScaleY = 1.03;
                 targetFrontLeftX = -1.05 + Math.sin(groomT) * 0.24;
                 targetFrontRightX = -1.05 - Math.sin(groomT) * 0.24;
-                targetHindRotX = 0.20;
+                targetHindRotX = 0.2;
                 targetFootRotX = 0.04;
                 targetHeadRotX = 0.24 + Math.sin(groomT * 2.0) * 0.07;
                 targetHeadRotY = Math.sin(cycleTime * 1.5) * 0.14;
@@ -6012,7 +6316,13 @@ uniform float uWhipZ;`
               }
             }
 
-            actor.group.position.y = THREE.MathUtils.damp(actor.group.position.y, actor.baseY + targetHopY, 22, dt);
+            // Immediate vertical shock-jump on snowball hit
+            targetHopY = Math.max(targetHopY, startleArc * 0.34);
+            if (startleArc > 0.02) {
+              targetBodyRotX -= startleArc * 0.22;
+            }
+
+            actor.group.position.y = THREE.MathUtils.damp(actor.group.position.y, actor.baseY + targetHopY, 24, dt);
             if (actor.bodyGroup) {
               actor.bodyGroup.rotation.x = THREE.MathUtils.damp(actor.bodyGroup.rotation.x, targetBodyRotX, 16, dt);
               actor.bodyGroup.scale.y = THREE.MathUtils.damp(actor.bodyGroup.scale.y, targetBodyScaleY, 18, dt);
@@ -6065,17 +6375,20 @@ uniform float uWhipZ;`
               actor.headGroup.rotation.y = THREE.MathUtils.damp(actor.headGroup.rotation.y, targetHeadRotY, 12, dt);
             }
 
-            // Tall ears independent twitch, swivel, & wind sweep during bounds
+            // Tall ears independent twitch, swivel, & swept-back wind tuck during panicked bounds
             if (actor.leftEar && actor.rightEar) {
               const earFlickL = Math.pow(Math.max(0, Math.sin(totalElapsed * 2.3 + bPhase)), 18);
               const earFlickR = Math.pow(Math.max(0, Math.sin(totalElapsed * 1.9 + bPhase * 1.7)), 18);
               const earAlert = (isCheering || isPeriscopeIdle) ? 0.22 : 0;
-              const hopEarSweep = isMoving ? -0.28 - Math.min(0.28, targetHopY * 1.2) : 0;
+              const hopEarSweep =
+                isMoving || fleeBlend > 0.05
+                  ? THREE.MathUtils.lerp(-0.28, -0.78, fleeBlend) - Math.min(0.28, targetHopY * 1.2)
+                  : 0;
 
               actor.leftEar.rotation.z = 0.18 - earAlert * 0.5 + earFlickL * 0.25;
               actor.rightEar.rotation.z = -0.32 + earAlert * 0.5 - earFlickR * 0.25;
-              actor.leftEar.rotation.x = hopEarSweep;
-              actor.rightEar.rotation.x = hopEarSweep;
+              actor.leftEar.rotation.x = hopEarSweep + startleArc * 0.25;
+              actor.rightEar.rotation.x = hopEarSweep + startleArc * 0.25;
               actor.leftEar.rotation.y = Math.sin(totalElapsed * 1.4 + bPhase) * 0.18;
               actor.rightEar.rotation.y = Math.cos(totalElapsed * 1.6 + bPhase) * 0.18;
             }
@@ -6118,26 +6431,26 @@ uniform float uWhipZ;`
                 const spread = actor.owlWingFold;
                 if (actor.leftWing && actor.rightWing) {
                   actor.leftWing.rotation.set(
-                    THREE.MathUtils.lerp(0.24, -0.05, spread),
-                    THREE.MathUtils.lerp(-0.24, -0.06, spread),
-                    THREE.MathUtils.lerp(1.34, -0.58, spread)
+                    THREE.MathUtils.lerp(-0.48, -0.05, spread),
+                    THREE.MathUtils.lerp(-0.38, -0.06, spread),
+                    THREE.MathUtils.lerp(1.32, -0.58, spread)
                   );
                   actor.rightWing.rotation.set(
-                    THREE.MathUtils.lerp(0.24, -0.05, spread),
-                    THREE.MathUtils.lerp(0.24, 0.06, spread),
-                    THREE.MathUtils.lerp(-1.34, 0.58, spread)
+                    THREE.MathUtils.lerp(-0.48, -0.05, spread),
+                    THREE.MathUtils.lerp(0.38, 0.06, spread),
+                    THREE.MathUtils.lerp(-1.32, 0.58, spread)
                   );
                 }
                 if (actor.owlWingOuterL && actor.owlWingOuterR) {
                   actor.owlWingOuterL.rotation.set(
-                    0.06 * (1 - spread),
-                    THREE.MathUtils.lerp(-0.34, -0.18, spread),
-                    THREE.MathUtils.lerp(-0.18, 0.25, spread)
+                    0.05 * (1 - spread),
+                    THREE.MathUtils.lerp(-0.18, -0.18, spread),
+                    THREE.MathUtils.lerp(-0.22, 0.25, spread)
                   );
                   actor.owlWingOuterR.rotation.set(
-                    0.06 * (1 - spread),
-                    THREE.MathUtils.lerp(0.34, 0.18, spread),
-                    THREE.MathUtils.lerp(0.18, -0.25, spread)
+                    0.05 * (1 - spread),
+                    THREE.MathUtils.lerp(0.18, 0.18, spread),
+                    THREE.MathUtils.lerp(0.22, -0.25, spread)
                   );
                 }
               } else {
@@ -6268,26 +6581,26 @@ uniform float uWhipZ;`
 
                 if (actor.leftWing && actor.rightWing) {
                   actor.leftWing.rotation.set(
-                    THREE.MathUtils.lerp(0.24, wingPitch, sp),
-                    THREE.MathUtils.lerp(-0.24, -wingSweep, sp),
-                    THREE.MathUtils.lerp(1.34, -flapAngle, sp)
+                    THREE.MathUtils.lerp(-0.48, wingPitch, sp),
+                    THREE.MathUtils.lerp(-0.38, -wingSweep, sp),
+                    THREE.MathUtils.lerp(1.32, -flapAngle, sp)
                   );
                   actor.rightWing.rotation.set(
-                    THREE.MathUtils.lerp(0.24, wingPitch, sp),
-                    THREE.MathUtils.lerp(0.24, wingSweep, sp),
-                    THREE.MathUtils.lerp(-1.34, flapAngle, sp)
+                    THREE.MathUtils.lerp(-0.48, wingPitch, sp),
+                    THREE.MathUtils.lerp(0.38, wingSweep, sp),
+                    THREE.MathUtils.lerp(-1.32, flapAngle, sp)
                   );
                 }
                 if (actor.owlWingOuterL && actor.owlWingOuterR) {
                   actor.owlWingOuterL.rotation.set(
-                    0.06 * (1 - sp),
-                    THREE.MathUtils.lerp(-0.34, -wristSweep, sp),
-                    THREE.MathUtils.lerp(-0.18, -wristBend, sp)
+                    0.05 * (1 - sp),
+                    THREE.MathUtils.lerp(-0.18, -wristSweep, sp),
+                    THREE.MathUtils.lerp(-0.22, -wristBend, sp)
                   );
                   actor.owlWingOuterR.rotation.set(
-                    0.06 * (1 - sp),
-                    THREE.MathUtils.lerp(0.34, wristSweep, sp),
-                    THREE.MathUtils.lerp(0.18, wristBend, sp)
+                    0.05 * (1 - sp),
+                    THREE.MathUtils.lerp(0.18, wristSweep, sp),
+                    THREE.MathUtils.lerp(0.22, wristBend, sp)
                   );
                 }
 
@@ -6402,23 +6715,23 @@ uniform float uWhipZ;`
                 actor.owlWingFold = THREE.MathUtils.damp(actor.owlWingFold ?? 0, targetSpread, 12, dt);
                 const sp = actor.owlWingFold;
 
-                actor.leftWing.rotation.x = THREE.MathUtils.lerp(0.24, 0.02, sp);
-                actor.rightWing.rotation.x = THREE.MathUtils.lerp(0.24, 0.02, sp);
-                actor.leftWing.rotation.y = THREE.MathUtils.lerp(-0.24, -0.08, sp);
-                actor.rightWing.rotation.y = THREE.MathUtils.lerp(0.24, 0.08, sp);
-                actor.leftWing.rotation.z = THREE.MathUtils.lerp(1.34, 0.18, sp);
-                actor.rightWing.rotation.z = THREE.MathUtils.lerp(-1.34, -0.18, sp);
+                actor.leftWing.rotation.x = THREE.MathUtils.lerp(-0.48, 0.02, sp);
+                actor.rightWing.rotation.x = THREE.MathUtils.lerp(-0.48, 0.02, sp);
+                actor.leftWing.rotation.y = THREE.MathUtils.lerp(-0.38, -0.08, sp);
+                actor.rightWing.rotation.y = THREE.MathUtils.lerp(0.38, 0.08, sp);
+                actor.leftWing.rotation.z = THREE.MathUtils.lerp(1.32, 0.18, sp);
+                actor.rightWing.rotation.z = THREE.MathUtils.lerp(-1.32, -0.18, sp);
 
                 if (actor.owlWingOuterL && actor.owlWingOuterR) {
                   actor.owlWingOuterL.rotation.set(
-                    0.06 * (1 - sp),
-                    THREE.MathUtils.lerp(-0.34, -0.12, sp),
-                    THREE.MathUtils.lerp(-0.18, 0.06, sp)
+                    0.05 * (1 - sp),
+                    THREE.MathUtils.lerp(-0.18, -0.12, sp),
+                    THREE.MathUtils.lerp(-0.22, 0.06, sp)
                   );
                   actor.owlWingOuterR.rotation.set(
-                    0.06 * (1 - sp),
-                    THREE.MathUtils.lerp(0.34, 0.12, sp),
-                    THREE.MathUtils.lerp(0.18, -0.06, sp)
+                    0.05 * (1 - sp),
+                    THREE.MathUtils.lerp(0.18, 0.12, sp),
+                    THREE.MathUtils.lerp(0.22, -0.06, sp)
                   );
                 }
               }
@@ -6522,6 +6835,9 @@ uniform float uWhipZ;`
         mistPoints.rotation.y = totalElapsed * (0.014 + snowSwirl * 0.42);
 
         // Snow globe rocking/bouncing spring dynamics around waist pivot
+        if (cameraModeRef.current !== 'outside' && shakeEnergy > 0.001) {
+          shakeEnergy *= Math.exp(-3.5 * dt);
+        }
         if (shakeEnergy > 0.001 || Math.abs(manualTiltX) > 0.001 || Math.abs(manualTiltZ) > 0.001 || Math.abs(manualBounceY) > 0.001) {
           shakeEnergy *= Math.exp(-2.6 * dt);
           if (shakeEnergy < 0.003) shakeEnergy = 0;
@@ -6561,29 +6877,26 @@ uniform float uWhipZ;`
         }
 
         // Update constant forest winter breeze & snow-globe shake spring-whip response
-        treeWindPhase += dt * (1.0 + snowSwirl * 0.85);
-        treeGustPhase += dt * (0.65 + snowSwirl * 0.55);
-        const whipTargetX =
-          -globePivot.rotation.z * 3.1 - Math.sin(shakePhase) * 0.42 * shakeEnergy;
-        const whipTargetZ =
-          globePivot.rotation.x * 3.1 + Math.cos(shakePhase * 0.87) * 0.34 * shakeEnergy;
-        treeWhipVelX += ((whipTargetX - treeWhipX) * 48 - treeWhipVelX * 4.8) * dt;
-        treeWhipVelZ += ((whipTargetZ - treeWhipZ) * 48 - treeWhipVelZ * 4.8) * dt;
-        treeWhipX = THREE.MathUtils.clamp(treeWhipX + treeWhipVelX * dt, -0.75, 0.75);
-        treeWhipZ = THREE.MathUtils.clamp(treeWhipZ + treeWhipVelZ * dt, -0.75, 0.75);
+        treeWindPhase += dt * (1.0 + Math.min(0.45, snowSwirl * 0.25));
+        treeGustPhase += dt * (0.72 + Math.min(0.35, snowSwirl * 0.2));
+        const whipTargetX = THREE.MathUtils.clamp(-globePivot.rotation.z * 1.65, -0.34, 0.34);
+        const whipTargetZ = THREE.MathUtils.clamp(globePivot.rotation.x * 1.65, -0.34, 0.34);
+        treeWhipVelX += ((whipTargetX - treeWhipX) * 22 - treeWhipVelX * 6.4) * dt;
+        treeWhipVelZ += ((whipTargetZ - treeWhipZ) * 22 - treeWhipVelZ * 6.4) * dt;
+        treeWhipX = THREE.MathUtils.clamp(treeWhipX + treeWhipVelX * dt, -0.38, 0.38);
+        treeWhipZ = THREE.MathUtils.clamp(treeWhipZ + treeWhipVelZ * dt, -0.38, 0.38);
 
         treeWindUniforms.uWindTime.value = treeWindPhase;
         treeWindUniforms.uGustTime.value = treeGustPhase;
-        treeWindUniforms.uWindStrength.value = 1.0 + snowSwirl * 0.72;
-        treeWindUniforms.uShakeSwirl.value = snowSwirl * 0.65;
+        treeWindUniforms.uWindStrength.value = 1.0 + Math.min(0.65, snowSwirl * 0.42);
+        treeWindUniforms.uShakeSwirl.value = Math.min(0.8, snowSwirl * 0.45);
         treeWindUniforms.uWhipX.value = treeWhipX;
         treeWindUniforms.uWhipZ.value = treeWhipZ;
 
-        const isOutside = cameraModeRef.current === 'outside';
-        const outsideFlakeBoost = isOutside ? 0.28 : 0;
+        const outsideFlakeBoost = 0.28 * outsideVisualBlend;
         snowPointsMat.size =
-          0.31 +
-          (isOutside ? 0.08 : 0) +
+          snowBaseSize +
+          0.08 * outsideVisualBlend +
           Math.min(0.18, snowSwirl * 0.07) +
           outsideFlakeBoost * Math.min(1, extraSnowIntensity);
         snowPointsMat.opacity = Math.min(0.98, 0.84 + extraSnowIntensity * 0.14);
@@ -6774,28 +7087,123 @@ uniform float uWhipZ;`
         }
 
         if (!firstPerson.isActive()) {
-          if (cameraTransitioning) {
-            camera.position.x = THREE.MathUtils.damp(camera.position.x, _targetCamPos.x, 7, dt);
-            camera.position.y = THREE.MathUtils.damp(camera.position.y, _targetCamPos.y, 7, dt);
-            camera.position.z = THREE.MathUtils.damp(camera.position.z, _targetCamPos.z, 7, dt);
+          if (domeTransition.active && domeTransition.curve) {
+            domeTransition.elapsed += dt;
+            const u = Math.min(1, domeTransition.elapsed / domeTransition.duration);
+            // Monotonic asymmetric glide ease: graceful launch, flowing cruise, long silky landing settle
+            const w = u + 0.085 * Math.sin(u * Math.PI);
+            const s = w * w * w * (w * (w * 6 - 15) + 10);
 
-            controls.target.x = THREE.MathUtils.damp(controls.target.x, _targetCamLook.x, 7, dt);
-            controls.target.y = THREE.MathUtils.damp(controls.target.y, _targetCamLook.y, 7, dt);
-            controls.target.z = THREE.MathUtils.damp(controls.target.z, _targetCamLook.z, 7, dt);
+            domeTransition.curve.getPointAt(s, _transPos);
+            camera.position.copy(_transPos);
 
-            if (
-              camera.position.distanceTo(_targetCamPos) < 0.02 &&
-              controls.target.distanceTo(_targetCamLook) < 0.02
-            ) {
-              camera.position.copy(_targetCamPos);
-              controls.target.copy(_targetCamLook);
-              cameraTransitioning = false;
+            // Dynamic aerial FOV breathe (subtle speed sensation mid-flight, zero at takeoff & landing)
+            const nextFov = baseCameraFov + Math.sin(Math.PI * s) * 3.6;
+            if (Math.abs(camera.fov - nextFov) > 0.01) {
+              camera.fov = nextFov;
+              camera.updateProjectionMatrix();
             }
+
+            // Continuously gliding look-target spline + seamless start/end orientation blend
+            if (domeTransition.lookCurve) {
+              domeTransition.lookCurve.getPointAt(s, _transLookPos);
+            } else {
+              _transLookPos.copy(domeTransition.midLookTarget);
+            }
+            if (_transLookPos.distanceToSquared(_transPos) < 0.04) {
+              _transLookPos.copy(_transPos).add(_transForwardFallback);
+            }
+            _transLookMat.lookAt(_transPos, _transLookPos, _transUp);
+            _transMidQuat.setFromRotationMatrix(_transLookMat);
+            const wStart = THREE.MathUtils.smoothstep(s, 0.0, 0.24);
+            const wEnd = THREE.MathUtils.smoothstep(s, 0.74, 1.0);
+            _transCurQuat.copy(domeTransition.startQuat).slerp(_transMidQuat, wStart);
+            _transCurQuat.slerp(domeTransition.endQuat, wEnd);
+
+            // Subtle organic flight banking roll into horizontal turns (strictly zero at endpoints)
+            domeTransition.curve.getTangentAt(Math.max(0, s - 0.045), _transTanBehind);
+            domeTransition.curve.getTangentAt(Math.min(1, s + 0.045), _transTanAhead);
+            _transTurnDelta.subVectors(_transTanAhead, _transTanBehind);
+            _transRight.set(1, 0, 0).applyQuaternion(_transCurQuat);
+            const bankRaw = _transTurnDelta.dot(_transRight);
+            const bankAngle =
+              THREE.MathUtils.clamp(-bankRaw * 0.28, -0.06, 0.06) * Math.sin(Math.PI * s);
+            _transRollQuat.setFromAxisAngle(_transForwardZ, bankAngle);
+            camera.quaternion.copy(_transCurQuat).multiply(_transRollQuat);
+
+            // Perceptually uniform logarithmic wheel scale morph with staggered timing & soft spring cushion
+            const isEntering = domeTransition.targetMode === 'firstPerson';
+            const scaleStart = isEntering ? 0.04 : 0.11;
+            const scaleSpan = isEntering ? 0.82 : 0.77;
+            const st = THREE.MathUtils.clamp((u - scaleStart) / scaleSpan, 0, 1);
+            const stEase = st * st * st * (st * (st * 6 - 15) + 10);
+            const logStart = Math.log(Math.max(0.25, domeTransition.startWheelScale));
+            const logTarget = Math.log(Math.max(0.25, domeTransition.targetWheelScale));
+            const logSpan = Math.abs(logTarget - logStart);
+            let logCushion = 0;
+            if (logSpan > 0.25 && u > 0.66) {
+              const cPhase = Math.min(1, (u - 0.66) / 0.34);
+              const bell = Math.sin(cPhase * Math.PI);
+              logCushion = bell * bell * (isEntering ? -0.045 : 0.048);
+            }
+            currentWheelScale = Math.exp(
+              THREE.MathUtils.lerp(logStart, logTarget, stEase) + logCushion
+            );
+            wheelRig.setScale(currentWheelScale);
+
+            outsideVisualBlend = THREE.MathUtils.lerp(
+              domeTransition.startOutsideVisual,
+              domeTransition.targetOutsideVisual,
+              stEase
+            );
+
+            // Swap glass dome FrontSide <-> BackSide right when crossing the crystal sphere wall
+            snowGlobe.glassDome.getWorldPosition(_globeWorldCenter);
+            const camInsideGlass =
+              camera.position.distanceTo(_globeWorldCenter) < SNOW_GLOBE_SPHERE_R;
+            if (camInsideGlass !== lastGlassInsideState) {
+              lastGlassInsideState = camInsideGlass;
+              snowGlobe.setInsideView(camInsideGlass);
+            }
+
+            if (u >= 1) {
+              const landedMode = domeTransition.targetMode;
+              setDomeTransitionActive(false);
+              domeTransition.curve = null;
+              domeTransition.lookCurve = null;
+              if (Math.abs(camera.fov - baseCameraFov) > 0.01) {
+                camera.fov = baseCameraFov;
+                camera.updateProjectionMatrix();
+              }
+              currentWheelScale = domeTransition.targetWheelScale;
+              wheelRig.setScale(currentWheelScale);
+              outsideVisualBlend = domeTransition.targetOutsideVisual;
+
+              if (landedMode === 'firstPerson') {
+                lastGlassInsideState = true;
+                snowGlobe.setInsideView(true);
+                firstPerson.setActive(true);
+                firstPerson.resetPose();
+                controls.enabled = false;
+                renderer.domElement.focus?.({ preventScroll: true });
+              } else {
+                lastGlassInsideState = false;
+                snowGlobe.setInsideView(false);
+                camera.position.set(...OUTSIDE_CAMERA_VIEW.pos);
+                controls.target.set(...OUTSIDE_CAMERA_VIEW.target);
+                controls.minDistance = 45.0;
+                controls.maxDistance = 152.0;
+                controls.maxPolarAngle = Math.PI * 0.72;
+                controls.enabled = !uiBlockedRef.current;
+                controls.update();
+              }
+            }
+          } else {
+            controls.minDistance = 45.0;
+            controls.maxDistance = 152.0;
+            controls.maxPolarAngle = Math.PI * 0.72;
+            controls.update();
           }
-          controls.minDistance = 45.0;
-          controls.maxDistance = 152.0;
-          controls.maxPolarAngle = Math.PI * 0.72;
-          controls.update();
         }
 
         if (giftRevealRig.isActive() && giftRevealRig.isWorldSpace()) {
@@ -6814,7 +7222,9 @@ uniform float uWhipZ;`
         } else {
           giftRevealRig.update(dt, totalElapsed, camera.aspect, pointerNdcX, pointerNdcY);
         }
-        renderer.render(scene, camera);
+        if (!renderer.getContext().isContextLost()) {
+          renderer.render(scene, camera);
+        }
 
         if (isSoftwareGl) afterDraw(tick);
         else frameId = requestAnimationFrame(tick);
@@ -6838,7 +7248,7 @@ uniform float uWhipZ;`
             elfActors[swapIdx].elfCheerStyle = tmp;
           }
           giftRevealRig.close();
-          controls.enabled = !firstPerson.isActive() && !uiBlockedRef.current;
+          controls.enabled = !firstPerson.isActive() && !domeTransition.active && !uiBlockedRef.current;
           spinPhase = 'windup';
           spinWindupTime = 0;
           celebrateTimer = 0;
@@ -6860,36 +7270,168 @@ uniform float uWhipZ;`
         shakeGlobe: (impulse = 1.05) => {
           triggerGlobeShake(impulse);
         },
+        setLookSensitivity: (sens) => {
+          lookSensitivityRef.current = sens;
+          controls.rotateSpeed = sens;
+        },
         setCameraMode: (mode) => {
           cameraModeRef.current = mode;
+          if (mode === activeTargetCameraMode) {
+            return;
+          }
+          const prevTargetMode = activeTargetCameraMode;
+          activeTargetCameraMode = mode;
+
           const nextFp = mode === 'firstPerson';
-          const wasFirstPerson = firstPerson.isActive();
-          if (nextFp !== wasFirstPerson && giftRevealRig.isActive()) {
+          if (nextFp !== (prevTargetMode === 'firstPerson') && giftRevealRig.isActive()) {
             giftRevealRig.close();
             onDismissRevealRef.current?.();
           }
-          firstPerson.setActive(nextFp);
-          snowGlobe.setInsideView(nextFp);
+
           if (!nextFp && document.pointerLockElement === renderer.domElement) {
             document.exitPointerLock?.();
           }
-          controls.enabled = !nextFp && !uiBlockedRef.current;
-          if (mode === 'outside') {
-            if (wasFirstPerson) {
-              camera.position.set(0, 18.0, 80.0);
-              controls.target.set(0, 14.5, 0);
-              controls.update();
+
+          // Snapshot exact current camera pose before disabling firstPerson / OrbitControls
+          const startPos = camera.position.clone();
+          _transStartQuat.copy(camera.quaternion);
+          firstPerson.setActive(false);
+          controls.enabled = false;
+          isDraggingLook = false;
+          isDragShaking = false;
+
+          snowGlobe.glassDome.getWorldPosition(_globeWorldCenter);
+          const currentlyInsideGlass = startPos.distanceTo(_globeWorldCenter) < SNOW_GLOBE_SPHERE_R - 1.0;
+          lastGlassInsideState = startPos.distanceTo(_globeWorldCenter) < SNOW_GLOBE_SPHERE_R;
+          snowGlobe.setInsideView(lastGlassInsideState);
+
+          const points: THREE.Vector3[] = [startPos];
+          const startForward = new THREE.Vector3(0, 0, -1).applyQuaternion(_transStartQuat);
+          const startLookTarget = startPos.clone().addScaledVector(startForward, 16);
+          let midLookTarget = new THREE.Vector3(0, 4.4, 0);
+          let endLookTarget = new THREE.Vector3(0, 4.4, 0);
+
+          if (mode === 'firstPerson') {
+            const spawn = firstPerson.getSpawnPose();
+            _transEndQuat.setFromEuler(new THREE.Euler(spawn.pitch, spawn.yaw, 0, 'YXZ'));
+            const spawnFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(_transEndQuat);
+            endLookTarget = spawn.pos.clone().addScaledVector(spawnFwd, 16);
+            midLookTarget.set(0, 4.4, 0);
+
+            if (currentlyInsideGlass) {
+              // Mid-exit reversal while camera is still inside the dome: glide cleanly to spawn
+              const midX = startPos.x * 0.4;
+              const midY = THREE.MathUtils.clamp(Math.max(startPos.y + 0.9, 5.2), 3.6, 12.0);
+              const midZ = THREE.MathUtils.clamp(Math.max(startPos.z * 0.55, 14.0), 12.2, 22.0);
+              const midPt = new THREE.Vector3(midX, midY, midZ);
+              if (startPos.distanceToSquared(midPt) > 4 && midPt.distanceToSquared(spawn.pos) > 4) {
+                points.push(midPt);
+              }
+            } else {
+              // Orbit gracefully around the outside of the globe if entering from the side or rear
+              const az = Math.atan2(startPos.x, startPos.z);
+              const horizDist = Math.hypot(startPos.x, startPos.z);
+              if (Math.abs(az) > 1.05 || startPos.z < 24) {
+                const sideSign = Math.abs(startPos.x) > 0.5 ? Math.sign(startPos.x) : 1;
+                const midAz = Math.abs(az) > 2.6 ? sideSign * 1.45 : az * 0.48;
+                const rSwing = Math.max(54, Math.min(84, horizDist * 0.82));
+                const ySwing = Math.max(20.0, Math.min(34, startPos.y * 0.85 + 3.5));
+                points.push(
+                  new THREE.Vector3(Math.sin(midAz) * rSwing, ySwing, Math.cos(midAz) * rSwing)
+                );
+              }
+
+              // Sweeping dive through the upper-front crystal dome -> smooth snow avenue approach
+              const portalX = THREE.MathUtils.clamp(startPos.x * 0.08, -3.5, 3.5);
+              const portalPt = new THREE.Vector3(portalX, 15.6, 44.0);
+              if (startPos.distanceToSquared(portalPt) > 16) {
+                points.push(portalPt);
+              }
+              points.push(new THREE.Vector3(portalX * 0.35, 9.6, 26.8));
+              points.push(new THREE.Vector3(0, 4.1, 17.2));
             }
-            _targetCamPos.set(...OUTSIDE_CAMERA_VIEW.pos);
-            _targetCamLook.set(...OUTSIDE_CAMERA_VIEW.target);
-            cameraTransitioning = true;
+
+            points.push(spawn.pos.clone());
+            domeTransition.midLookTarget.copy(midLookTarget);
+            domeTransition.targetWheelScale = INSIDE_WHEEL_SCALE;
+            domeTransition.targetOutsideVisual = 0;
           } else {
-            if (!wasFirstPerson) {
-              firstPerson.resetPose();
+            const endPos = new THREE.Vector3(...OUTSIDE_CAMERA_VIEW.pos);
+            const endTarget = new THREE.Vector3(...OUTSIDE_CAMERA_VIEW.target);
+            _transLookMat.lookAt(endPos, endTarget, _transUp);
+            _transEndQuat.setFromRotationMatrix(_transLookMat);
+            endLookTarget = endTarget.clone();
+            midLookTarget.set(0, 8.8, 0);
+
+            if (currentlyInsideGlass) {
+              const sideSign = Math.abs(startPos.x) > 0.6 ? Math.sign(startPos.x) : 1;
+              if (startPos.z < 5.0) {
+                // Behind or beside the central wheel: arc gracefully around the plaza so camera never clips the growing wheel
+                points.push(
+                  new THREE.Vector3(
+                    startPos.x * 0.65 + sideSign * 4.5,
+                    Math.max(startPos.y + 4.8, 11.8),
+                    Math.max(startPos.z, -16.0)
+                  )
+                );
+                points.push(new THREE.Vector3(sideSign * 17.5, 15.8, 10.5));
+                points.push(new THREE.Vector3(sideSign * 3.5, 16.4, 43.8));
+              } else {
+                let liftX = startPos.x * 0.45;
+                let liftZ = THREE.MathUtils.clamp(startPos.z + 6.0, 12.0, 26.0);
+                const liftR = Math.hypot(liftX, liftZ);
+                if (liftR > 27) {
+                  liftX *= 27 / liftR;
+                  liftZ *= 27 / liftR;
+                }
+                const liftY = Math.max(startPos.y + 4.4, 11.4);
+                points.push(new THREE.Vector3(liftX, liftY, liftZ));
+
+                const portalX = THREE.MathUtils.clamp(startPos.x * 0.14, -4.0, 4.0);
+                points.push(new THREE.Vector3(portalX, 16.2, 43.8));
+              }
+            } else {
+              const az = Math.atan2(startPos.x, startPos.z);
+              const horizDist = Math.hypot(startPos.x, startPos.z);
+              if (Math.abs(az) > 1.05 || startPos.z < 24) {
+                const sideSign = Math.abs(startPos.x) > 0.5 ? Math.sign(startPos.x) : 1;
+                const midAz = Math.abs(az) > 2.6 ? sideSign * 1.45 : az * 0.48;
+                const rSwing = Math.max(54, Math.min(84, horizDist * 0.85));
+                const ySwing = Math.max(19.0, Math.min(32, startPos.y * 0.85 + 3.0));
+                points.push(
+                  new THREE.Vector3(Math.sin(midAz) * rSwing, ySwing, Math.cos(midAz) * rSwing)
+                );
+              }
             }
-            cameraTransitioning = false;
-            renderer.domElement.focus?.({ preventScroll: true });
+
+            points.push(endPos);
+            domeTransition.midLookTarget.copy(midLookTarget);
+            domeTransition.targetWheelScale = OUTSIDE_WHEEL_SCALE;
+            domeTransition.targetOutsideVisual = 1;
           }
+
+          if (points.length === 2) {
+            points.splice(1, 0, startPos.clone().lerp(points[1], 0.5));
+          }
+
+          const curve = new THREE.CatmullRomCurve3(points, false, 'centripetal', 0.5);
+          const lookCurve = new THREE.CatmullRomCurve3(
+            [startLookTarget, midLookTarget, endLookTarget],
+            false,
+            'centripetal',
+            0.5
+          );
+          const arcLen = curve.getLength();
+          domeTransition.targetMode = mode;
+          domeTransition.elapsed = 0;
+          domeTransition.duration = THREE.MathUtils.clamp(1.12 + arcLen * 0.0082, 1.32, 2.22);
+          domeTransition.curve = curve;
+          domeTransition.lookCurve = lookCurve;
+          domeTransition.startQuat.copy(_transStartQuat);
+          domeTransition.endQuat.copy(_transEndQuat);
+          domeTransition.startWheelScale = currentWheelScale;
+          domeTransition.startOutsideVisual = outsideVisualBlend;
+          setDomeTransitionActive(true);
         },
         enterFirstPerson: (capturePointer = true) => {
           actionsRef.current?.setCameraMode('firstPerson');
@@ -6913,10 +7455,10 @@ uniform float uWhipZ;`
           qualityModeRef.current = mode;
           const modeNow = isSoftwareGl ? 'medium' : mode;
           const isLowMode = modeNow !== 'high';
-          renderer.setPixelRatio(modeNow === 'medium' ? 1.0 : highPixelRatio);
-          renderer.shadowMap.enabled = !isSoftwareGl;
+          const nextPr = modeNow === 'medium' ? 1.0 : highPixelRatio;
+          renderer.setPixelRatio(nextPr);
+          auroraSky.setPixelRatio(nextPr);
           renderer.shadowMap.type = isLowMode ? THREE.BasicShadowMap : THREE.PCFShadowMap;
-          keyLight.castShadow = !isSoftwareGl;
           const w = container.clientWidth || window.innerWidth;
           const h = container.clientHeight || window.innerHeight;
           renderer.setSize(w, h);
@@ -6956,7 +7498,7 @@ uniform float uWhipZ;`
               document.exitPointerLock?.();
             }
           } else {
-            controls.enabled = !firstPerson.isActive();
+            controls.enabled = !firstPerson.isActive() && !domeTransition.active;
           }
         },
         exportGlb: async () => {
@@ -7023,7 +7565,8 @@ uniform float uWhipZ;`
               giftRevealRig.open(next, wheelHubCam, false);
             }
           } else {
-            controls.enabled = !firstPerson.isActive() && !uiBlockedRef.current;
+            controls.enabled =
+              !firstPerson.isActive() && !domeTransition.active && !uiBlockedRef.current;
             giftRevealRig.close();
           }
         },
@@ -7041,6 +7584,7 @@ uniform float uWhipZ;`
 
       return () => {
         disposed = true;
+        setDomeTransitionActive(false);
         cancelAnimationFrame(frameId);
         clearTimeout(frameId);
         resizeObserver.disconnect();

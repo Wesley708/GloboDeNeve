@@ -2,15 +2,19 @@ import { useState } from 'react';
 import {
   Check,
   Gamepad2,
+  Gauge,
   Gift,
   Globe,
   Home,
+  Maximize,
+  Minimize,
   Music,
   Plus,
   RotateCcw,
   SlidersHorizontal,
   Trash2,
   Trophy,
+  Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
@@ -24,8 +28,15 @@ interface SettingsModalProps {
   qualityMode: RoletaQualityMode;
   recommendedQuality: RoletaQualityMode;
   onChangeQualityMode: (mode: RoletaQualityMode) => void;
+  volume: number;
+  muted: boolean;
+  onChangeVolume: (volume: number) => void;
+  lookSensitivity: number;
+  onChangeLookSensitivity: (sensitivity: number) => void;
   musicMuted: boolean;
   onToggleMusic: (muted: boolean) => void;
+  isFullscreen: boolean;
+  onToggleFullscreen: () => void;
   slices: WheelSlice[];
   removeSortedItem: boolean;
   onClose: () => void;
@@ -43,8 +54,15 @@ export function SettingsModal({
   qualityMode,
   recommendedQuality,
   onChangeQualityMode,
+  volume,
+  muted,
+  onChangeVolume,
+  lookSensitivity,
+  onChangeLookSensitivity,
   musicMuted,
   onToggleMusic,
+  isFullscreen,
+  onToggleFullscreen,
   slices,
   removeSortedItem,
   onClose,
@@ -86,6 +104,7 @@ export function SettingsModal({
     { label: 'Atirar bola de neve', keys: 'Clique Esq.' },
     { label: 'Fechar prêmio aberto', keys: 'Clique / Esc / Bola de neve' },
     { label: 'Sair do domo', keys: 'Q' },
+    { label: 'Tela cheia', keys: 'E' },
   ];
 
   const outsideControls = [
@@ -93,6 +112,7 @@ export function SettingsModal({
     { label: 'Chacoalhar o globo', keys: 'Botão Dir. / Espaço' },
     { label: 'Girar a roleta', keys: 'Clique no centro' },
     { label: 'Entrar no domo', keys: 'Q' },
+    { label: 'Tela cheia', keys: 'E' },
   ];
 
   return (
@@ -239,6 +259,42 @@ export function SettingsModal({
                 </div>
               </div>
 
+              {/* Fullscreen Mode */}
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-5 border-b border-white/10">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-semibold text-white">Modo tela cheia</span>
+                    <kbd className="rounded border border-amber-300/40 bg-black/40 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
+                      Atalho: E
+                    </kbd>
+                  </div>
+                  <p className="mt-0.5 text-xs text-slate-300/80">
+                    Expanda o visual da vila para ocupar toda a tela do dispositivo
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={onToggleFullscreen}
+                  className={`flex items-center justify-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer border shrink-0 ${
+                    isFullscreen
+                      ? 'bg-amber-400/20 text-amber-100 border-amber-300/60 hover:bg-amber-400/30'
+                      : 'bg-white/5 text-slate-200 border-white/10 hover:bg-white/10 hover:text-white'
+                  }`}
+                >
+                  {isFullscreen ? (
+                    <>
+                      <Minimize className="h-3.5 w-3.5 text-amber-300" />
+                      <span>Sair da tela cheia</span>
+                    </>
+                  ) : (
+                    <>
+                      <Maximize className="h-3.5 w-3.5 text-amber-300" />
+                      <span>Ativar tela cheia</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
               {/* Graphics Quality */}
               <div className="flex flex-col gap-3 pb-5 border-b border-white/10">
                 <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -290,6 +346,87 @@ export function SettingsModal({
                     </button>
                   </div>
                 </div>
+              </div>
+
+              {/* Screen / Camera Sensitivity */}
+              <div className="flex flex-col gap-3 pb-5 border-b border-white/10">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white/5 border border-white/10 text-amber-200">
+                      <Gauge className="h-4 w-4" />
+                    </div>
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label htmlFor="sensitivity-slider" className="text-sm font-semibold text-white">
+                          Sensibilidade da tela
+                        </label>
+                        {Math.abs(lookSensitivity - 1.0) > 0.01 && (
+                          <button
+                            type="button"
+                            onClick={() => onChangeLookSensitivity(1.0)}
+                            className="text-[11px] font-medium text-amber-200/90 underline decoration-amber-300/40 underline-offset-2 hover:text-amber-100 cursor-pointer"
+                          >
+                            Padrão (100%)
+                          </button>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-xs text-slate-300/80">
+                        Velocidade ao girar o globo ou olhar ao redor
+                      </p>
+                    </div>
+                  </div>
+                  <span className="min-w-[3.25rem] rounded-lg border border-white/10 bg-black/30 px-2.5 py-1 text-center font-mono text-xs font-semibold tabular-nums text-amber-200">
+                    {Math.round(lookSensitivity * 100)}%
+                  </span>
+                </div>
+                <input
+                  id="sensitivity-slider"
+                  type="range"
+                  min={0.25}
+                  max={2.5}
+                  step={0.05}
+                  value={lookSensitivity}
+                  onChange={(e) => onChangeLookSensitivity(parseFloat(e.target.value))}
+                  aria-label="Sensibilidade da tela"
+                  className="h-2 w-full cursor-pointer rounded-lg bg-black/45 accent-amber-400 touch-pan-y"
+                />
+              </div>
+
+              {/* Master Volume */}
+              <div className="flex flex-col gap-3 pb-5 border-b border-white/10">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white/5 border border-white/10 text-amber-200">
+                      {muted || volume <= 0.001 ? (
+                        <VolumeX className="h-4 w-4" />
+                      ) : (
+                        <Volume2 className="h-4 w-4" />
+                      )}
+                    </div>
+                    <div>
+                      <label htmlFor="volume-slider" className="text-sm font-semibold text-white">
+                        Volume geral
+                      </label>
+                      <p className="mt-0.5 text-xs text-slate-300/80">
+                        Som da vila, efeitos da roleta e música ambiente
+                      </p>
+                    </div>
+                  </div>
+                  <span className="min-w-[3.25rem] rounded-lg border border-white/10 bg-black/30 px-2.5 py-1 text-center font-mono text-xs font-semibold tabular-nums text-amber-200">
+                    {muted ? '0%' : `${Math.round(volume * 100)}%`}
+                  </span>
+                </div>
+                <input
+                  id="volume-slider"
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={muted ? 0 : volume}
+                  onChange={(e) => onChangeVolume(parseFloat(e.target.value))}
+                  aria-label="Volume geral"
+                  className="h-2 w-full cursor-pointer rounded-lg bg-black/45 accent-amber-400 touch-pan-y"
+                />
               </div>
 
               {/* Background Music */}

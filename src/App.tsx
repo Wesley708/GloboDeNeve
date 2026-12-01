@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowUp, LogIn, LogOut, Settings, Volume2, VolumeX } from 'lucide-react';
+import { ArrowUp, LogIn, LogOut, Maximize, Minimize, Settings, Volume2, VolumeX } from 'lucide-react';
 import {
   detectHardwareCapabilities,
   RoletaCameraMode,
@@ -24,10 +24,18 @@ export default function App() {
   const [cameraMode, setCameraMode] = useState<RoletaCameraMode>('outside');
   const [qualityMode, setQualityMode] = useState<RoletaQualityMode>(() => recommendedQuality);
   const [muted, setMuted] = useState(false);
+  const [volume, setVolume] = useState(1.0);
   const [musicMuted, setMusicMuted] = useState(false);
+  const [lookSensitivity, setLookSensitivity] = useState(1.0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [removeSortedItem, setRemoveSortedItem] = useState(false);
   const [isPointerLocked, setIsPointerLocked] = useState(false);
+  const [isDomeTransitioning, setIsDomeTransitioning] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(() => {
+    if (typeof document === 'undefined') return false;
+    const doc = document as unknown as { fullscreenElement?: Element; webkitFullscreenElement?: Element };
+    return Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+  });
   const wasPointerLockedRef = useRef(false);
   const cameraModeRef = useRef(cameraMode);
   const settingsOpenRef = useRef(settingsOpen);
@@ -45,19 +53,26 @@ export default function App() {
   };
 
   const [isMobile, setIsMobile] = useState(isMobileDevice);
+  const [isCompactHeight, setIsCompactHeight] = useState(
+    () => typeof window !== 'undefined' && window.innerHeight < 440
+  );
+  const [isViewportPortrait, setIsViewportPortrait] = useState(
+    () => typeof window !== 'undefined' && window.innerHeight > window.innerWidth
+  );
   const [dismissedPortraitNotice, setDismissedPortraitNotice] = useState(false);
-  const isPortrait =
-    isMobile && typeof window !== 'undefined' && window.innerHeight > window.innerWidth && !dismissedPortraitNotice;
+  const isPortrait = isMobile && isViewportPortrait && !dismissedPortraitNotice;
 
   useEffect(() => {
-    const checkMobile = () => {
+    const checkViewport = () => {
       setIsMobile(isMobileDevice());
+      setIsCompactHeight(window.innerHeight < 440);
+      setIsViewportPortrait(window.innerHeight > window.innerWidth);
     };
-    window.addEventListener('resize', checkMobile);
-    window.addEventListener('orientationchange', checkMobile);
+    window.addEventListener('resize', checkViewport);
+    window.addEventListener('orientationchange', checkViewport);
     return () => {
-      window.removeEventListener('resize', checkMobile);
-      window.removeEventListener('orientationchange', checkMobile);
+      window.removeEventListener('resize', checkViewport);
+      window.removeEventListener('orientationchange', checkViewport);
     };
   }, []);
 
@@ -116,6 +131,14 @@ export default function App() {
   }, [canCaptureDesktopPointer, isPortrait]);
 
   const handleShakeGlobe = useCallback(() => {
+    roletaAudio.unlock();
+    const motionEventCtor =
+      typeof window !== 'undefined'
+        ? (window.DeviceMotionEvent as unknown as { requestPermission?: () => Promise<string> })
+        : undefined;
+    if (motionEventCtor && typeof motionEventCtor.requestPermission === 'function') {
+      motionEventCtor.requestPermission().catch(() => {});
+    }
     viewportRef.current?.shakeGlobe(1.05);
   }, []);
 
@@ -124,10 +147,28 @@ export default function App() {
       const next = !prev;
       roletaAudio.setMuted(next);
       if (!next) {
+        if (volume <= 0.001) {
+          setVolume(0.5);
+          roletaAudio.setMasterVolume(0.5);
+        }
         roletaAudio.unlock();
       }
       return next;
     });
+  }, [volume]);
+
+  const handleChangeVolume = useCallback((nextVolume: number) => {
+    const clamped = Math.max(0, Math.min(1, nextVolume));
+    setVolume(clamped);
+    roletaAudio.setMasterVolume(clamped);
+    if (clamped <= 0.001) {
+      setMuted(true);
+      roletaAudio.setMuted(true);
+    } else {
+      setMuted(false);
+      roletaAudio.setMuted(false);
+      roletaAudio.unlock();
+    }
   }, []);
 
   const handleToggleMusic = useCallback((muteState?: boolean) => {
@@ -144,6 +185,52 @@ export default function App() {
   const handlePointerLockChange = useCallback((locked: boolean) => {
     setIsPointerLocked(locked);
     wasPointerLockedRef.current = locked;
+  }, []);
+
+  const handleToggleFullscreen = useCallback(() => {
+    roletaAudio.playUiClick();
+    const doc = document as unknown as {
+      fullscreenElement?: Element;
+      webkitFullscreenElement?: Element;
+      exitFullscreen?: () => Promise<void>;
+      webkitExitFullscreen?: () => Promise<void>;
+    };
+    const elem = document.documentElement as unknown as {
+      requestFullscreen?: () => Promise<void>;
+      webkitRequestFullscreen?: () => Promise<void>;
+    };
+
+    const isCurrentlyFullscreen = Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+
+    if (isCurrentlyFullscreen) {
+      if (doc.exitFullscreen) {
+        doc.exitFullscreen().catch(() => {});
+      } else if (doc.webkitExitFullscreen) {
+        doc.webkitExitFullscreen().catch(() => {});
+      }
+    } else {
+      if (elem.requestFullscreen) {
+        elem.requestFullscreen().catch(() => {});
+      } else if (elem.webkitRequestFullscreen) {
+        elem.webkitRequestFullscreen().catch(() => {});
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const updateFullscreenState = () => {
+      const doc = document as unknown as {
+        fullscreenElement?: Element;
+        webkitFullscreenElement?: Element;
+      };
+      setIsFullscreen(Boolean(doc.fullscreenElement || doc.webkitFullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', updateFullscreenState);
+    document.addEventListener('webkitfullscreenchange', updateFullscreenState);
+    return () => {
+      document.removeEventListener('fullscreenchange', updateFullscreenState);
+      document.removeEventListener('webkitfullscreenchange', updateFullscreenState);
+    };
   }, []);
 
   useEffect(() => {
@@ -164,6 +251,18 @@ export default function App() {
         return;
       }
 
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+
+      // Toggle fullscreen with shortcut 'E'
+      if (e.code === 'KeyE' || e.key === 'e' || e.key === 'E') {
+        e.preventDefault();
+        if (!e.repeat) {
+          handleToggleFullscreen();
+        }
+        return;
+      }
+
       if (settingsOpen || isPortrait || (winner && cameraMode === 'outside')) {
         if (e.code === 'Space') {
           e.preventDefault();
@@ -173,8 +272,6 @@ export default function App() {
         }
         return;
       }
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
 
       if (e.code === 'KeyQ' || e.key === 'q' || e.key === 'Q') {
         e.preventDefault();
@@ -196,7 +293,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [cameraMode, handleCloseSettings, handleShakeGlobe, handleToggleDomeView, isPortrait, settingsOpen, winner]);
+  }, [cameraMode, handleCloseSettings, handleShakeGlobe, handleToggleDomeView, handleToggleFullscreen, isPortrait, settingsOpen, winner]);
 
   useEffect(() => {
     if (cameraMode !== 'outside' || typeof window === 'undefined' || !('DeviceMotionEvent' in window)) {
@@ -218,7 +315,7 @@ export default function App() {
   }, [cameraMode, handleShakeGlobe]);
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-[#06151c] text-slate-100 select-none">
+    <div className="relative h-[100dvh] w-screen overflow-hidden bg-[#06151c] text-slate-100 select-none">
       {/* Full-viewport 3D Christmas Wheel Diorama */}
       <RoletaViewport
         ref={viewportRef}
@@ -226,6 +323,7 @@ export default function App() {
         winner={winner}
         cameraMode={cameraMode}
         qualityMode={qualityMode}
+        lookSensitivity={lookSensitivity}
         uiBlocked={settingsOpen || isPortrait}
         onSpinStart={handleSpinStart}
         onSpinComplete={handleSpinComplete}
@@ -235,6 +333,7 @@ export default function App() {
         }}
         onDismissReveal={() => setWinner(null)}
         onPointerLockChange={handlePointerLockChange}
+        onTransitionChange={setIsDomeTransitioning}
       />
 
       {/* Mobile Landscape Recommendation Overlay */}
@@ -260,29 +359,33 @@ export default function App() {
       )}
 
       {/* Mobile On-Screen PUBG-Style First-Person Controls */}
-      {isMobile && cameraMode === 'firstPerson' && !settingsOpen && (
+      {isMobile && cameraMode === 'firstPerson' && !isDomeTransitioning && !settingsOpen && !isPortrait && (
         <>
           {/* Bottom-Left Analog Virtual Joystick */}
-          <div className="pointer-events-auto fixed bottom-6 left-6 z-20 select-none touch-none">
+          <div className="pointer-events-auto fixed bottom-[max(1rem,env(safe-area-inset-bottom))] left-[max(1.1rem,env(safe-area-inset-left))] z-20 select-none touch-none">
             <PubgJoystick
+              compact={isCompactHeight}
               onChange={(x, y) => viewportRef.current?.setFirstPersonMoveStick(x, y)}
             />
           </div>
 
           {/* Bottom-Right Thumb Arc: Jump + Snowball Throw */}
-          <div className="pointer-events-none fixed bottom-6 right-6 z-20 select-none">
+          <div className="pointer-events-none fixed bottom-[max(1.1rem,env(safe-area-inset-bottom))] right-[max(1.25rem,env(safe-area-inset-right))] z-20 select-none">
             <button
               type="button"
               onPointerDown={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
+                roletaAudio.unlock();
                 viewportRef.current?.triggerFirstPersonJump();
               }}
-              className="pointer-events-auto absolute -top-20 -left-14 flex h-14 w-14 items-center justify-center rounded-full border border-white/40 bg-[#091821]/75 text-amber-100 shadow-lg active:scale-95 active:border-amber-300 active:bg-[#7c1616]/90 transition-transform touch-none"
+              className={`pointer-events-auto absolute flex items-center justify-center rounded-full border border-white/40 bg-[#091821]/75 text-amber-100 shadow-lg active:scale-95 active:border-amber-300 active:bg-[#7c1616]/90 transition-transform touch-none ${
+                isCompactHeight ? '-top-16 -left-12 h-12 w-12' : '-top-20 -left-14 h-14 w-14'
+              }`}
               title="Pular"
               aria-label="Pular"
             >
-              <ArrowUp className="h-6 w-6" />
+              <ArrowUp className={isCompactHeight ? 'h-5 w-5' : 'h-6 w-6'} />
             </button>
 
             <button
@@ -290,9 +393,12 @@ export default function App() {
               onPointerDown={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
+                roletaAudio.unlock();
                 viewportRef.current?.triggerFirstPersonThrow();
               }}
-              className="pointer-events-auto flex h-16 w-16 items-center justify-center rounded-full border-2 border-amber-300 bg-gradient-to-br from-[#7c1616] to-[#991b1b] text-2xl shadow-xl active:scale-95 transition-transform touch-none"
+              className={`pointer-events-auto flex items-center justify-center rounded-full border-2 border-amber-300 bg-gradient-to-br from-[#7c1616] to-[#991b1b] shadow-xl active:scale-95 transition-transform touch-none ${
+                isCompactHeight ? 'h-14 w-14 text-xl' : 'h-16 w-16 text-2xl'
+              }`}
               title="Jogar Bola de Neve"
               aria-label="Jogar Bola de Neve"
             >
@@ -303,7 +409,7 @@ export default function App() {
       )}
 
       {/* High-Contrast Festive Crosshair & Reticle (Only when controlling with locked mouse or on mobile) */}
-      {cameraMode === 'firstPerson' && !settingsOpen && (isMobile || isPointerLocked) && (
+      {cameraMode === 'firstPerson' && !isDomeTransitioning && !settingsOpen && (isMobile || isPointerLocked) && (
         <div
           aria-hidden="true"
           className="pointer-events-none fixed inset-0 z-10 flex items-center justify-center"
@@ -353,7 +459,7 @@ export default function App() {
       )}
 
       {/* Desktop Click-To-Control Banner (Shown before first click or when mouse is released with Esc) */}
-      {!isMobile && cameraMode === 'firstPerson' && !isPointerLocked && !settingsOpen && !winner && (
+      {!isMobile && cameraMode === 'firstPerson' && !isDomeTransitioning && !isPointerLocked && !settingsOpen && !winner && (
         <div className="pointer-events-none fixed inset-x-0 bottom-8 z-30 flex justify-center px-4">
           <button
             type="button"
@@ -372,14 +478,14 @@ export default function App() {
       )}
 
       {/* Minimal Top Bar */}
-      <header className="pointer-events-none fixed inset-x-0 top-0 z-10 flex items-center justify-end gap-4 px-4 py-4 sm:px-6">
+      <header className="pointer-events-none fixed inset-x-0 top-0 z-10 flex items-center justify-end gap-4 px-[max(0.75rem,env(safe-area-inset-right))] pt-[max(0.75rem,env(safe-area-inset-top))] sm:px-6 sm:pt-4">
         <div className="pointer-events-auto flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={handleToggleDomeView}
             title={cameraMode === 'outside' ? 'Entrar no domo (Q)' : 'Sair do domo e ver de fora (Q)'}
             aria-label={cameraMode === 'outside' ? 'Entrar no domo (Q)' : 'Sair do domo e ver de fora (Q)'}
-            className="flex h-10 items-center gap-2 rounded-full border-2 border-amber-400/60 bg-[#7c1616] px-4 text-xs sm:text-sm font-bold text-white shadow-lg transition-colors hover:bg-[#991b1b] focus-visible:outline-2 focus-visible:outline-amber-400"
+            className="flex h-9 sm:h-10 items-center gap-1.5 sm:gap-2 rounded-full border-2 border-amber-400/60 bg-[#7c1616] px-3 sm:px-4 text-xs sm:text-sm font-bold text-white shadow-lg transition-colors hover:bg-[#991b1b] focus-visible:outline-2 focus-visible:outline-amber-400"
           >
             {cameraMode === 'outside' ? (
               <>
@@ -405,9 +511,19 @@ export default function App() {
             onClick={handleToggleMute}
             aria-label={muted ? 'Ativar som' : 'Silenciar som'}
             title={muted ? 'Ativar som' : 'Silenciar som'}
-            className="flex h-10 w-10 items-center justify-center rounded-full border border-amber-400/50 bg-[#7c1616] text-amber-100 shadow-lg transition-colors hover:bg-[#991b1b] focus-visible:outline-2 focus-visible:outline-amber-400"
+            className="flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-full border border-amber-400/50 bg-[#7c1616] text-amber-100 shadow-lg transition-colors hover:bg-[#991b1b] focus-visible:outline-2 focus-visible:outline-amber-400"
           >
             {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleToggleFullscreen}
+            aria-label={isFullscreen ? 'Sair da tela cheia (E)' : 'Tela cheia (E)'}
+            title={isFullscreen ? 'Sair da tela cheia (E)' : 'Tela cheia (E)'}
+            className="flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-full border border-amber-400/50 bg-[#7c1616] text-amber-100 shadow-lg transition-colors hover:bg-[#991b1b] focus-visible:outline-2 focus-visible:outline-amber-400"
+          >
+            {isFullscreen ? <Minimize className="h-4 w-4" /> : <Maximize className="h-4 w-4" />}
           </button>
 
           <button
@@ -415,7 +531,7 @@ export default function App() {
             onClick={() => setSettingsOpen(true)}
             aria-label="Abrir configurações"
             title="Configurações"
-            className="flex h-10 w-10 items-center justify-center rounded-full border border-amber-400/50 bg-[#7c1616] text-amber-100 shadow-lg transition-colors hover:bg-[#991b1b] focus-visible:outline-2 focus-visible:outline-amber-400"
+            className="flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-full border border-amber-400/50 bg-[#7c1616] text-amber-100 shadow-lg transition-colors hover:bg-[#991b1b] focus-visible:outline-2 focus-visible:outline-amber-400"
           >
             <Settings className="h-4 w-4" />
           </button>
@@ -437,8 +553,15 @@ export default function App() {
         qualityMode={qualityMode}
         recommendedQuality={recommendedQuality}
         onChangeQualityMode={setQualityMode}
+        volume={volume}
+        muted={muted}
+        onChangeVolume={handleChangeVolume}
+        lookSensitivity={lookSensitivity}
+        onChangeLookSensitivity={setLookSensitivity}
         musicMuted={musicMuted}
         onToggleMusic={handleToggleMusic}
+        isFullscreen={isFullscreen}
+        onToggleFullscreen={handleToggleFullscreen}
         slices={slices}
         removeSortedItem={removeSortedItem}
         onClose={handleCloseSettings}

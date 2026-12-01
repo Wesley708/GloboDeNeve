@@ -3,14 +3,17 @@ import { useEffect, useRef, useState } from 'react';
 interface PubgJoystickProps {
   onChange: (x: number, y: number) => void;
   onInteract?: () => void;
+  compact?: boolean;
 }
 
-const OUTER_SIZE = 128;
-const KNOB_SIZE = 52;
-const MAX_RADIUS = 42;
 const DEADZONE = 0.1;
 
-export function PubgJoystick({ onChange, onInteract }: PubgJoystickProps) {
+export function PubgJoystick({ onChange, onInteract, compact = false }: PubgJoystickProps) {
+  const outerSize = compact ? 104 : 124;
+  const knobSize = compact ? 44 : 50;
+  const maxRadius = compact ? 34 : 40;
+  const innerGuideSize = compact ? 60 : 72;
+
   const baseRef = useRef<HTMLDivElement | null>(null);
   const activePointerIdRef = useRef<number | null>(null);
   const onChangeRef = useRef(onChange);
@@ -30,15 +33,15 @@ export function PubgJoystick({ onChange, onInteract }: PubgJoystickProps) {
     let dy = clientY - cy;
     const dist = Math.hypot(dx, dy);
 
-    if (dist > MAX_RADIUS && dist > 0.001) {
-      const scale = MAX_RADIUS / dist;
+    if (dist > maxRadius && dist > 0.001) {
+      const scale = maxRadius / dist;
       dx *= scale;
       dy *= scale;
     }
 
     setKnobOffset({ x: dx, y: dy });
 
-    const normMag = Math.min(1, dist / MAX_RADIUS);
+    const normMag = Math.min(1, dist / maxRadius);
     if (normMag < DEADZONE) {
       onChangeRef.current(0, 0);
       return;
@@ -64,8 +67,8 @@ export function PubgJoystick({ onChange, onInteract }: PubgJoystickProps) {
     };
   }, []);
 
-  const normDist = Math.hypot(knobOffset.x, knobOffset.y) / MAX_RADIUS;
-  const isSprinting = active && normDist >= 0.82 && -knobOffset.y / MAX_RADIUS > 0.45;
+  const normDist = Math.hypot(knobOffset.x, knobOffset.y) / maxRadius;
+  const isSprinting = active && normDist >= 0.82 && -knobOffset.y / maxRadius > 0.45;
 
   return (
     <div
@@ -102,7 +105,7 @@ export function PubgJoystick({ onChange, onInteract }: PubgJoystickProps) {
         if (e.pointerId !== activePointerIdRef.current) return;
         resetStick();
       }}
-      style={{ width: OUTER_SIZE, height: OUTER_SIZE }}
+      style={{ width: outerSize, height: outerSize }}
       className={`relative flex items-center justify-center rounded-full touch-none select-none transition-opacity duration-150 ${
         active ? 'opacity-100' : 'opacity-80'
       }`}
@@ -119,7 +122,10 @@ export function PubgJoystick({ onChange, onInteract }: PubgJoystickProps) {
       />
 
       {/* Inner guide circle */}
-      <div className="pointer-events-none absolute h-[74px] w-[74px] rounded-full border border-white/12" />
+      <div
+        style={{ width: innerGuideSize, height: innerGuideSize }}
+        className="pointer-events-none absolute rounded-full border border-white/12"
+      />
 
       {/* Cardinal direction ticks */}
       <span
@@ -143,8 +149,8 @@ export function PubgJoystick({ onChange, onInteract }: PubgJoystickProps) {
       {/* Analog draggable thumb knob */}
       <div
         style={{
-          width: KNOB_SIZE,
-          height: KNOB_SIZE,
+          width: knobSize,
+          height: knobSize,
           transform: `translate3d(${knobOffset.x}px, ${knobOffset.y}px, 0)`,
         }}
         className={`pointer-events-none flex items-center justify-center rounded-full border shadow-lg transition-colors ${

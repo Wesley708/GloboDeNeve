@@ -3,6 +3,7 @@ import * as THREE from 'three';
 export interface AuroraSkyRig {
   group: THREE.Group;
   update: (elapsedSeconds: number) => void;
+  setPixelRatio: (pr: number) => void;
   dispose: () => void;
 }
 
@@ -401,11 +402,7 @@ export function createAuroraSky(
   const materials: THREE.Material[] = [];
 
   // ==================== 1. NIGHT SKY DOME ====================
-  const skyGeo = new THREE.SphereGeometry(
-    178,
-    isLow ? 20 : 32,
-    isLow ? 12 : 20
-  );
+  const skyGeo = new THREE.SphereGeometry(178, isLow ? 20 : 32, isLow ? 12 : 20);
   geometries.push(skyGeo);
 
   const skyMat = new THREE.ShaderMaterial({
@@ -951,6 +948,9 @@ export function createAuroraSky(
           }
         }
       }
+    },
+    setPixelRatio: (pr: number) => {
+      starPointsMat.uniforms.uPixelRatio.value = pr;
     },
     dispose: () => {
       geometries.forEach((g) => g.dispose());

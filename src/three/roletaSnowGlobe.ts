@@ -54,12 +54,13 @@ const GLASS_DOME_FRAG = /* glsl */ `
     float oneMinusNdotV = 1.0 - ndotv;
 
     // Rich ice-glass Fresnel
-    float fresnelSoft = pow(oneMinusNdotV, 2.2);
-    float fresnelRim = pow(oneMinusNdotV, 4.2);
+    float fresnelSoft = pow(max(oneMinusNdotV, 0.0001), 2.2);
+    float fresnelRim = pow(max(oneMinusNdotV, 0.0001), 4.2);
 
     // Spherical lookup into rich freezing frost & crystal map
+    float safeX = (abs(dir.x) < 0.0001 && abs(dir.z) < 0.0001) ? 0.0001 : dir.x;
     vec2 frostUv = vec2(
-      atan(dir.z, dir.x) * 0.15915494 + 0.5,
+      atan(dir.z, safeX) * 0.15915494 + 0.5,
       asin(clamp(dir.y, -1.0, 1.0)) * 0.31830988 + 0.5
     );
     vec3 frostSample = texture2D(uFrostMap, frostUv).rgb;
@@ -82,12 +83,12 @@ const GLASS_DOME_FRAG = /* glsl */ `
 
     float rawIce = contourRim * 0.75 + lowerRime * 0.92 + topCrown * 0.65;
     float iceCrust = clamp(rawIce * (0.35 + 0.65 * frozenMist) * viewClarity, 0.0, 1.0);
-    float needles = pow(crystalDendrites, 1.3) * smoothstep(0.08, 0.62, oneMinusNdotV) * wheelClearance * 0.82;
+    float needles = pow(max(crystalDendrites, 0.0001), 1.3) * smoothstep(0.08, 0.62, oneMinusNdotV) * wheelClearance * 0.82;
 
     // Sparkly sub-zero ice crystal shimmer
     float sparkHash = hash21(floor(frostUv * vec2(420.0, 210.0)));
     float isSpark = step(0.972, sparkHash);
-    float sparkPulse = pow(0.5 + 0.5 * sin(uTime * 3.8 + sparkHash * 68.0 + ndotv * 14.0), 3.5);
+    float sparkPulse = pow(max(0.5 + 0.5 * sin(uTime * 3.8 + sparkHash * 68.0 + ndotv * 14.0), 0.0001), 3.5);
     float iceSparkles = isSpark * sparkPulse * (iceCrust + needles) * 1.15;
 
     // Icy diffuse and sparkling specular highlights
@@ -95,36 +96,74 @@ const GLASS_DOME_FRAG = /* glsl */ `
     vec3 frostDiffuse = vec3(0.90, 0.95, 1.0) * (0.60 + 0.40 * keyDiffuse);
 
     vec3 H1 = normalize(uKeyLightDir + V);
-    float specKey = pow(max(dot(N, H1), 0.0), 45.0) * 0.22;
+    float specKey = pow(max(dot(N, H1), 0.0001), 45.0) * 0.22;
     vec3 H2 = normalize(uRimLightDir + V);
-    float specRim = pow(max(dot(N, H2), 0.0), 35.0) * 0.16;
+    float specRim = pow(max(dot(N, H2), 0.0001), 35.0) * 0.16;
 
     // Deep sub-zero frosty palette
     vec3 subZeroGlass = vec3(0.52, 0.70, 0.86);
     vec3 thickFrostCol = vec3(0.92, 0.97, 1.0);
     vec3 crystalEdge = vec3(0.80, 0.92, 1.0);
 
-    vec3 col = subZeroGlass * (0.12 + 0.88 * fresnelSoft);
-    col = mix(col, thickFrostCol * frostDiffuse, iceCrust);
-    col += crystalEdge * needles * 0.55;
-    col += vec3(0.96, 0.99, 1.0) * (specKey + specRim + iceSparkles);
-
-    float alpha = clamp(
-      0.02 +
-      fresnelSoft * 0.22 +
-      fresnelRim * 0.28 +
-      iceCrust * 0.52 +
-      needles * 0.35 +
-      (specKey + specRim) * 0.35,
-      0.0,
-      0.72
-    );
+    float alpha = 0.0;
+    vec3 col = vec3(0.0);
 
     if (uInside > 0.5) {
-      float insideFrost = clamp(iceCrust * 0.85 + needles * 0.9 + contourRim * 0.5, 0.0, 1.0);
-      col = mix(col, thickFrostCol * frostDiffuse, insideFrost * 0.70);
-      alpha = mix(alpha, 0.12 + insideFrost * 0.42 + fresnelSoft * 0.22, 0.86);
+      // Inside a sphere, V aligns closely with N (ndotv ~ 0.95-1.0 near spawn),
+      // so interior frost and glass presence are driven by dome height, spherical dendrites, and cold sheen.
+      float lowerRimeIn = smoothstep(10.5, -0.5, vWorldPos.y + (crystalDendrites - 0.5) * 4.5);
+      float topCrownIn = smoothstep(0.28, 0.98, dir.y + (crystalDendrites - 0.5) * 0.30);
+      float midVeinsIn = pow(max(crystalDendrites, 0.0001), 1.55) * (0.45 + 0.55 * frozenMist);
+
+      float insideFrost = clamp(
+        lowerRimeIn * (0.55 + 0.45 * crystalDendrites) +
+        topCrownIn * (0.38 + 0.48 * frozenMist) +
+        midVeinsIn * 0.42,
+        0.0,
+        1.0
+      );
+
+      // Subtle interior specular & curved dome sheen so the glass shell reads against the night sky
+      float innerSpark = isSpark * sparkPulse * (0.35 + insideFrost * 0.95) * 0.75;
+      float domeRibSheen = pow(max(0.0001, 1.0 - abs(dir.y - 0.38) * 1.9), 2.2) * 0.14;
+      float insideSpec = (specKey * 0.75 + specRim * 0.85 + domeRibSheen + microGrains * 0.16);
+
+      vec3 insideGlassCol = mix(vec3(0.68, 0.84, 0.96), vec3(0.92, 0.97, 1.0), insideFrost);
+      col = insideGlassCol * (0.78 + 0.22 * keyDiffuse) + vec3(0.95, 0.99, 1.0) * (insideSpec + innerSpark);
+
+      // Visible enough right from spawn to clearly feel the frozen glass dome, while keeping stars & aurora sharp
+      alpha = clamp(
+        0.045 +
+        insideFrost * 0.24 +
+        midVeinsIn * 0.14 +
+        microGrains * 0.08 +
+        fresnelSoft * 0.16 +
+        insideSpec * 0.32 +
+        innerSpark * 0.28,
+        0.045,
+        0.44
+      );
+    } else {
+      col = subZeroGlass * (0.12 + 0.88 * fresnelSoft);
+      col = mix(col, thickFrostCol * frostDiffuse, iceCrust);
+      col += crystalEdge * needles * 0.55;
+      col += vec3(0.96, 0.99, 1.0) * (specKey + specRim + iceSparkles);
+
+      alpha = clamp(
+        0.02 +
+        fresnelSoft * 0.22 +
+        fresnelRim * 0.28 +
+        iceCrust * 0.52 +
+        needles * 0.35 +
+        (specKey + specRim) * 0.35,
+        0.0,
+        0.72
+      );
     }
+
+    // Softly dissolve glass fragments right against the camera lens during fly-through transitions
+    float camSurfaceDist = length(cameraPosition - vWorldPos);
+    alpha *= smoothstep(0.25, 1.85, camSurfaceDist);
 
     gl_FragColor = vec4(col, alpha);
     #include <tonemapping_fragment>
@@ -240,8 +279,6 @@ function createMahoganyTextures(
   isLow: boolean
 ): {
   map: THREE.CanvasTexture;
-  bumpMap: THREE.CanvasTexture;
-  roughnessMap: THREE.CanvasTexture;
 } {
   const w = isLow ? 512 : 1024;
   const h = isLow ? 256 : 512;
@@ -251,117 +288,132 @@ function createMahoganyTextures(
   albedoCanvas.height = h;
   const ctx = albedoCanvas.getContext('2d')!;
 
-  const bumpCanvas = document.createElement('canvas');
-  bumpCanvas.width = w;
-  bumpCanvas.height = h;
-  const bCtx = bumpCanvas.getContext('2d')!;
-
-  const roughCanvas = document.createElement('canvas');
-  roughCanvas.width = w;
-  roughCanvas.height = h;
-  const rCtx = roughCanvas.getContext('2d')!;
-
-  // Rich hand-rubbed mahogany lacquer base tone
+  // Smooth, warm natural satin walnut-mahogany wood base
   const baseGrad = ctx.createLinearGradient(0, 0, 0, h);
-  baseGrad.addColorStop(0, '#3e140b');
-  baseGrad.addColorStop(0.28, '#531d10');
-  baseGrad.addColorStop(0.55, '#47180d');
-  baseGrad.addColorStop(0.82, '#3a1209');
-  baseGrad.addColorStop(1, '#280a05');
+  baseGrad.addColorStop(0.0, '#441f12');
+  baseGrad.addColorStop(0.24, '#562918');
+  baseGrad.addColorStop(0.5, '#4b2314');
+  baseGrad.addColorStop(0.76, '#3f1c0f');
+  baseGrad.addColorStop(1.0, '#2d1209');
   ctx.fillStyle = baseGrad;
   ctx.fillRect(0, 0, w, h);
 
-  bCtx.fillStyle = '#808080';
-  bCtx.fillRect(0, 0, w, h);
-
-  rCtx.fillStyle = '#363636';
-  rCtx.fillRect(0, 0, w, h);
-
-  // Subtle warm burl / cathedral figure bands
-  for (let b = 0; b < 18; b++) {
-    const cx = ((b * 173 + 60) % w);
-    const cy = ((b * 97 + 40) % h);
-    const rx = 95 + ((b * 43) % 90);
-    const ry = 28 + ((b * 29) % 34);
-    const burlGrad = ctx.createRadialGradient(cx, cy, 4, cx, cy, rx);
-    burlGrad.addColorStop(0, 'rgba(132, 54, 24, 0.24)');
-    burlGrad.addColorStop(0.55, 'rgba(92, 32, 14, 0.12)');
-    burlGrad.addColorStop(1, 'rgba(40, 10, 5, 0)');
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.scale(1, ry / rx);
-    ctx.translate(-cx, -cy);
-    ctx.fillStyle = burlGrad;
-    ctx.beginPath();
-    ctx.arc(cx, cy, rx, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
+  // Soft, broad organic tone bands (no harsh knots or noisy dots)
+  for (let b = 0; b < 14; b++) {
+    const cy = ((b + 0.5) / 14) * h;
+    const bandGrad = ctx.createLinearGradient(0, cy - 26, 0, cy + 26);
+    const warm = b % 2 === 0 ? 'rgba(116, 58, 30, 0.14)' : 'rgba(26, 9, 4, 0.14)';
+    bandGrad.addColorStop(0, 'rgba(0,0,0,0)');
+    bandGrad.addColorStop(0.5, warm);
+    bandGrad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = bandGrad;
+    ctx.fillRect(0, cy - 26, w, 52);
   }
 
-  // Flowing horizontal mahogany wood-grain veins + matching bump & sheen variation
-  for (let i = 0; i < 340; i++) {
-    const y = (i / 340) * h;
+  // Smooth continuous long-grain wood fibers (soft anti-aliased strokes, zero pixel pores)
+  const veinCount = isLow ? 160 : 240;
+  for (let i = 0; i < veinCount; i++) {
+    const yBase = (i / veinCount) * h;
     const isDark = i % 3 === 0;
-    const isHighlight = i % 7 === 0;
-    const alpha = 0.08 + ((i * 37) % 10) * 0.016;
+    const isWarm = i % 7 === 0;
+    const alpha = 0.06 + ((i * 23) % 8) * 0.012;
 
     ctx.strokeStyle = isDark
-      ? `rgba(18, 4, 2, ${alpha * 1.15})`
-      : isHighlight
-        ? `rgba(146, 62, 30, ${alpha * 0.68})`
-        : `rgba(104, 38, 18, ${alpha * 0.72})`;
-    ctx.lineWidth = 0.8 + ((i * 13) % 3) * 0.75;
+      ? `rgba(24, 9, 4, ${alpha * 1.1})`
+      : isWarm
+        ? `rgba(132, 68, 36, ${alpha * 0.72})`
+        : `rgba(88, 42, 22, ${alpha * 0.78})`;
+    ctx.lineWidth = 1.2 + (i % 3) * 0.7;
 
-    bCtx.strokeStyle = isDark ? 'rgba(65, 65, 65, 0.35)' : 'rgba(185, 185, 185, 0.25)';
-    bCtx.lineWidth = ctx.lineWidth;
-
-    rCtx.strokeStyle = isDark ? 'rgba(92, 92, 92, 0.32)' : 'rgba(32, 32, 32, 0.28)';
-    rCtx.lineWidth = ctx.lineWidth;
-
-    const buildPath = (targetCtx: CanvasRenderingContext2D) => {
-      targetCtx.beginPath();
-      targetCtx.moveTo(0, y);
-      for (let x = 0; x <= w; x += 32) {
-        const wave =
-          Math.sin((x / w) * Math.PI * 2 * 2 + i * 0.55) * 4.2 +
-          Math.cos((x / w) * Math.PI * 2 * 5 + i * 1.1) * 1.6;
-        targetCtx.lineTo(x, y + wave);
-      }
-      targetCtx.stroke();
-    };
-
-    buildPath(ctx);
-    buildPath(bCtx);
-    buildPath(rCtx);
+    ctx.beginPath();
+    ctx.moveTo(0, yBase);
+    for (let x = 0; x <= w; x += 24) {
+      const wave =
+        Math.sin((x / w) * Math.PI * 2 * 2 + i * 0.48) * 3.8 +
+        Math.cos((x / w) * Math.PI * 2 * 4 + i * 0.95) * 1.2;
+      ctx.lineTo(x, yBase + wave);
+    }
+    ctx.stroke();
   }
 
-  // Fine natural wood-vessel pores
-  for (let p = 0; p < 1600; p++) {
-    const px = (p * 197 + (p % 17) * 13) % w;
-    const py = (p * 89 + (p % 11) * 7) % h;
-    const plen = 4 + (p % 14);
-    ctx.fillStyle = p % 4 === 0 ? 'rgba(14, 3, 2, 0.28)' : 'rgba(28, 7, 4, 0.16)';
-    ctx.fillRect(px, py, plen, 1.1);
-    bCtx.fillStyle = 'rgba(40, 40, 40, 0.42)';
-    bCtx.fillRect(px, py, plen, 1.1);
+  const map = new THREE.CanvasTexture(albedoCanvas);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.wrapS = THREE.RepeatWrapping;
+  map.wrapT = THREE.RepeatWrapping;
+  map.repeat.set(5, 2);
+  map.anisotropy = maxAnisotropy;
+  map.needsUpdate = true;
+
+  return { map };
+}
+
+function createFrontPlaqueTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  const w = 512;
+  const h = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+
+  // Brushed antique champagne-brass nameplate background
+  const bg = ctx.createLinearGradient(0, 0, w, h);
+  bg.addColorStop(0.0, '#b9892d');
+  bg.addColorStop(0.28, '#e8c468');
+  bg.addColorStop(0.5, '#f6db88');
+  bg.addColorStop(0.74, '#cfa13f');
+  bg.addColorStop(1.0, '#96681c');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, w, h);
+
+  // Subtle horizontal brushed-metal hairline striations
+  for (let y = 0; y < h; y += 2) {
+    ctx.fillStyle = y % 4 === 0 ? 'rgba(255, 248, 220, 0.07)' : 'rgba(65, 38, 6, 0.07)';
+    ctx.fillRect(0, y, w, 1);
   }
 
-  const configureTex = (canvas: HTMLCanvasElement, isColor: boolean) => {
-    const tex = new THREE.CanvasTexture(canvas);
-    if (isColor) tex.colorSpace = THREE.SRGBColorSpace;
-    tex.wrapS = THREE.RepeatWrapping;
-    tex.wrapT = THREE.RepeatWrapping;
-    tex.repeat.set(6, 2);
-    tex.anisotropy = maxAnisotropy;
-    tex.needsUpdate = true;
-    return tex;
-  };
+  // Engraved dark bronze border & inner filigree corners
+  ctx.strokeStyle = '#3b2106';
+  ctx.lineWidth = 6;
+  ctx.strokeRect(16, 16, w - 32, h - 32);
 
-  return {
-    map: configureTex(albedoCanvas, true),
-    bumpMap: configureTex(bumpCanvas, false),
-    roughnessMap: configureTex(roughCanvas, false),
-  };
+  ctx.strokeStyle = 'rgba(72, 38, 8, 0.72)';
+  ctx.lineWidth = 2.5;
+  ctx.strokeRect(26, 26, w - 52, h - 52);
+
+  // Corner brass rivets
+  const rivets: Array<[number, number]> = [
+    [38, 38],
+    [w - 38, 38],
+    [38, h - 38],
+    [w - 38, h - 38],
+  ];
+  for (const [rx, ry] of rivets) {
+    ctx.fillStyle = '#3a2007';
+    ctx.beginPath();
+    ctx.arc(rx, ry, 7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fef3c7';
+    ctx.beginPath();
+    ctx.arc(rx - 1.5, ry - 1.5, 4.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Engraved festive typography
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#2c1504';
+  ctx.font = '700 48px Georgia, "Times New Roman", serif';
+  ctx.fillText('FELIZ NATAL', w * 0.5, h * 0.42);
+
+  ctx.fillStyle = '#4d2708';
+  ctx.font = '600 20px Georgia, "Times New Roman", serif';
+  ctx.fillText('✦  PÓLO NORTE • VILA DA ROLETA  ✦', w * 0.5, h * 0.69);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = maxAnisotropy;
+  tex.needsUpdate = true;
+  return tex;
 }
 
 function createSatinRibbonTexture(maxAnisotropy: number): THREE.CanvasTexture {
@@ -712,70 +764,133 @@ export function createSnowGlobeEnclosure(options: {
   crystalInst.computeBoundingSphere();
   group.add(crystalInst);
 
-  // 3. Sculpted High-Gloss Lacquered Mahogany Pedestal Body + Carved Architectural Trim
+  // 3. Classic Satin Hand-Rubbed Walnut/Mahogany Pedestal Body (20% lower profile, zero specular sparkle)
   const mahoganyTextures = createMahoganyTextures(maxAnisotropy, isLow);
-  textures.push(mahoganyTextures.map, mahoganyTextures.bumpMap, mahoganyTextures.roughnessMap);
+  const frontPlaqueTex = createFrontPlaqueTexture(maxAnisotropy);
+  textures.push(mahoganyTextures.map, frontPlaqueTex);
 
-  const lacqueredMahoganyMat = isLow
-    ? new THREE.MeshStandardMaterial({
-        map: mahoganyTextures.map,
-        bumpMap: mahoganyTextures.bumpMap,
-        bumpScale: 0.032,
-        roughnessMap: mahoganyTextures.roughnessMap,
-        color: 0xffffff,
-        roughness: 0.2,
-        metalness: 0.06,
-        envMapIntensity: 1.65,
-      })
-    : new THREE.MeshPhysicalMaterial({
-        map: mahoganyTextures.map,
-        bumpMap: mahoganyTextures.bumpMap,
-        bumpScale: 0.042,
-        roughnessMap: mahoganyTextures.roughnessMap,
-        color: 0xffffff,
-        roughness: 0.20,
-        metalness: 0.04,
-        clearcoat: 1.15,
-        clearcoatRoughness: 0.045,
-        envMapIntensity: 1.95,
-      });
-  const darkWalnutTrimMat = isLow
-    ? new THREE.MeshStandardMaterial({
-        map: mahoganyTextures.map,
-        color: 0x8c5342,
-        roughness: 0.24,
-        metalness: 0.06,
-        envMapIntensity: 1.35,
-      })
-    : new THREE.MeshPhysicalMaterial({
-        map: mahoganyTextures.map,
-        bumpMap: mahoganyTextures.bumpMap,
-        bumpScale: 0.04,
-        color: 0x8c5342,
-        roughness: 0.22,
-        metalness: 0.05,
-        clearcoat: 1.05,
-        clearcoatRoughness: 0.055,
-        envMapIntensity: 1.55,
-      });
-  const mapleInlayMat = isLow
-    ? new THREE.MeshStandardMaterial({
-        color: 0xd4a373,
-        roughness: 0.28,
-        metalness: 0.02,
-      })
-    : new THREE.MeshPhysicalMaterial({
-        color: 0xd4a373,
-        roughness: 0.22,
-        metalness: 0.02,
-        clearcoat: 0.9,
-        clearcoatRoughness: 0.10,
-      });
-  materials.push(lacqueredMahoganyMat, darkWalnutTrimMat, mapleInlayMat);
+  const satinMahoganyMat = new THREE.MeshStandardMaterial({
+    map: mahoganyTextures.map,
+    color: 0xffffff,
+    roughness: 0.56,
+    metalness: 0.02,
+    envMapIntensity: 0.48,
+  });
 
+  const darkWalnutTrimMat = new THREE.MeshStandardMaterial({
+    map: mahoganyTextures.map,
+    color: 0x99624c,
+    roughness: 0.60,
+    metalness: 0.02,
+    envMapIntensity: 0.42,
+  });
+
+  const recessedPanelMat = new THREE.MeshStandardMaterial({
+    map: mahoganyTextures.map,
+    color: 0x734432,
+    roughness: 0.64,
+    metalness: 0.02,
+    envMapIntensity: 0.38,
+  });
+
+  const mapleInlayMat = new THREE.MeshStandardMaterial({
+    color: 0xcfa16b,
+    roughness: 0.52,
+    metalness: 0.02,
+    envMapIntensity: 0.45,
+  });
+
+  const plaqueFaceMat = new THREE.MeshStandardMaterial({
+    map: frontPlaqueTex,
+    roughness: 0.38,
+    metalness: 0.65,
+    envMapIntensity: 0.9,
+  });
+
+  materials.push(
+    satinMahoganyMat,
+    darkWalnutTrimMat,
+    recessedPanelMat,
+    mapleInlayMat,
+    plaqueFaceMat
+  );
+
+  // Height scaled by 0.80 (-20%) anchored under the glass seating seam at y = -0.42
+  const scaleWoodY = (oldY: number) => -0.42 + (oldY + 0.42) * 0.8;
+
+  // Smooth drum profile helper (graceful curved entasis from base plinth up to collar)
+  const DRUM_Y_BOT = scaleWoodY(-14.55); // -11.724
+  const DRUM_Y_TOP = scaleWoodY(-5.05);  // -4.124
+  const drumRadiusAtY = (y: number) => {
+    const t = THREE.MathUtils.clamp((y - DRUM_Y_BOT) / (DRUM_Y_TOP - DRUM_Y_BOT), 0, 1);
+    return THREE.MathUtils.lerp(42.12, 40.76, t) + Math.sin(t * Math.PI) * 0.24;
+  };
+
+  const drumCurvePoints: THREE.Vector2[] = [];
+  const drumCurveSteps = 12;
+  for (let i = 0; i <= drumCurveSteps; i++) {
+    const t = i / drumCurveSteps;
+    const py = THREE.MathUtils.lerp(DRUM_Y_BOT, DRUM_Y_TOP, t);
+    drumCurvePoints.push(new THREE.Vector2(drumRadiusAtY(py), py));
+  }
+
+  // Smooth curved woodworking profile helper (ovolo beads, scotia coves & plinth mouldings)
+  const addArcCurve = (
+    pts: THREE.Vector2[],
+    cx: number,
+    cy: number,
+    rx: number,
+    ry: number,
+    aStart: number,
+    aEnd: number,
+    steps: number
+  ) => {
+    for (let i = 0; i <= steps; i++) {
+      const a = THREE.MathUtils.lerp(aStart, aEnd, i / steps);
+      pts.push(new THREE.Vector2(cx + Math.cos(a) * rx, cy + Math.sin(a) * ry));
+    }
+  };
+
+  const pedestalProfile: THREE.Vector2[] = [
+    new THREE.Vector2(0.0, scaleWoodY(-18.85)),
+    new THREE.Vector2(44.2, scaleWoodY(-18.85)),
+    new THREE.Vector2(45.25, scaleWoodY(-18.62)),
+    new THREE.Vector2(45.52, scaleWoodY(-18.22)),
+    new THREE.Vector2(45.52, scaleWoodY(-17.42)),
+  ];
+  addArcCurve(pedestalProfile, 44.35, scaleWoodY(-17.42), 1.15, 0.58 * 0.8, 0, Math.PI * 0.45, 5);
+  pedestalProfile.push(new THREE.Vector2(43.45, scaleWoodY(-16.65)));
+  addArcCurve(pedestalProfile, 43.95, scaleWoodY(-16.22), 0.72, 0.42 * 0.8, -Math.PI * 0.55, Math.PI * 0.45, 5);
+  pedestalProfile.push(new THREE.Vector2(42.72, scaleWoodY(-15.55)));
+  addArcCurve(pedestalProfile, 42.32, scaleWoodY(-15.05), 0.55, 0.46 * 0.8, -Math.PI * 0.35, Math.PI * 0.45, 5);
+
+  pedestalProfile.push(...drumCurvePoints);
+
+  pedestalProfile.push(new THREE.Vector2(41.12, scaleWoodY(-4.88)));
+  addArcCurve(pedestalProfile, 41.2, scaleWoodY(-4.48), 0.52, 0.38 * 0.8, -Math.PI * 0.45, Math.PI * 0.48, 5);
+  addArcCurve(pedestalProfile, 41.12, scaleWoodY(-3.45), 0.74, 0.58 * 0.8, -Math.PI * 0.52, Math.PI * 0.52, 6);
+  pedestalProfile.push(new THREE.Vector2(40.04, scaleWoodY(-2.5)));
+  addArcCurve(pedestalProfile, 40.06, scaleWoodY(-1.62), 0.76, 0.56 * 0.8, -Math.PI * 0.48, Math.PI * 0.52, 6);
+  pedestalProfile.push(
+    new THREE.Vector2(39.04, scaleWoodY(-0.78)),
+    new THREE.Vector2(38.34, -0.42),
+    new THREE.Vector2(SNOW_GLOBE_RADIUS - 0.1, -0.42),
+    new THREE.Vector2(0.0, -0.42)
+  );
+
+  const pedestalGeo = new THREE.LatheGeometry(pedestalProfile, isLow ? 64 : 128);
+  geometries.push(pedestalGeo);
+
+  const pedestalMesh = new THREE.Mesh(pedestalGeo, satinMahoganyMat);
+  pedestalMesh.receiveShadow = !isLow;
+  group.add(pedestalMesh);
+
+  // Subtle honey-maple marquetry inlay rings along the turned plinth & drum edges
   const inlaySpecs = [
-    { r: 41.5, tube: 0.05, y: -14.18 },
-    { r: 43.8, tube: 0.055, y: -17.42 },
+    { r: 40.94, tube: 0.055, y: scaleWoodY(-4.96) },
+    { r: 42.26, tube: 0.055, y: scaleWoodY(-14.72) },
+    { r: 43.48, tube: 0.055, y: scaleWoodY(-16.66) },
+    { r: 45.52, tube: 0.06, y: scaleWoodY(-17.45) },
   ];
   for (const spec of inlaySpecs) {
     const ringGeo = new THREE.TorusGeometry(spec.r, spec.tube, 8, radialSegs);
@@ -786,69 +901,13 @@ export function createSnowGlobeEnclosure(options: {
     group.add(ringMesh);
   }
 
-  // Smooth drum profile helper (graceful curved entasis from base plinth up to collar)
-  const DRUM_Y_BOT = -14.8;
-  const DRUM_Y_TOP = -4.65;
-  const drumRadiusAtY = (y: number) => {
-    const t = THREE.MathUtils.clamp((y - DRUM_Y_BOT) / (DRUM_Y_TOP - DRUM_Y_BOT), 0, 1);
-    return THREE.MathUtils.lerp(42.1, 40.72, t) + Math.sin(t * Math.PI) * 0.24;
-  };
-
-  const drumCurvePoints: THREE.Vector2[] = [];
-  const drumCurveSteps = 8;
-  for (let i = 0; i <= drumCurveSteps; i++) {
-    const t = i / drumCurveSteps;
-    const py = THREE.MathUtils.lerp(DRUM_Y_BOT, DRUM_Y_TOP, t);
-    drumCurvePoints.push(new THREE.Vector2(drumRadiusAtY(py), py));
-  }
-
-  // Multi-stepped heirloom plinth, turned cove mouldings, curved drum & glass collar
-  const pedestalProfile: THREE.Vector2[] = [
-    new THREE.Vector2(0.0, -18.75),
-    new THREE.Vector2(43.8, -18.75),
-    new THREE.Vector2(44.95, -18.55),
-    new THREE.Vector2(45.35, -18.1),
-    new THREE.Vector2(45.35, -17.42),
-    // Lower ogee plinth step + shadow reveal groove
-    new THREE.Vector2(44.85, -16.92),
-    new THREE.Vector2(43.65, -16.58),
-    new THREE.Vector2(43.05, -16.24),
-    new THREE.Vector2(43.45, -15.88),
-    new THREE.Vector2(42.85, -15.42),
-    new THREE.Vector2(42.25, -15.08),
-    ...drumCurvePoints,
-    // Lower turned collar ovolo ring + crisp cove reveal
-    new THREE.Vector2(41.15, -4.35),
-    new THREE.Vector2(41.68, -3.9),
-    new THREE.Vector2(41.78, -3.38),
-    new THREE.Vector2(41.45, -2.86),
-    new THREE.Vector2(40.02, -2.48),
-    // Upper turned collar ovolo ring cradling the glass dome
-    new THREE.Vector2(40.55, -2.06),
-    new THREE.Vector2(40.76, -1.55),
-    new THREE.Vector2(40.42, -1.06),
-    new THREE.Vector2(39.02, -0.78),
-    new THREE.Vector2(38.34, -0.42),
-    new THREE.Vector2(SNOW_GLOBE_RADIUS - 0.1, -0.42),
-    new THREE.Vector2(0.0, -0.42),
-  ];
-  const pedestalGeo = new THREE.LatheGeometry(
-    pedestalProfile,
-    isLow ? 56 : 128
-  );
-  geometries.push(pedestalGeo);
-
-  const pedestalMesh = new THREE.Mesh(pedestalGeo, lacqueredMahoganyMat);
-  pedestalMesh.receiveShadow = !isLow;
-  group.add(pedestalMesh);
-
   // Turned antique-brass inlay trim rings accenting the stepped collar and plinth mouldings
   const brassTrimSpecs: Array<{ r: number; tube: number; y: number }> = [
-    { r: 39.04, tube: 0.085, y: -0.78 },
-    { r: 40.06, tube: 0.09, y: -2.48 },
-    { r: 40.82, tube: 0.075, y: -4.54 },
-    { r: 42.32, tube: 0.075, y: -15.05 },
-    { r: 43.1, tube: 0.095, y: -16.24 },
+    { r: 39.05, tube: 0.08, y: scaleWoodY(-0.78) },
+    { r: 40.08, tube: 0.085, y: scaleWoodY(-2.5) },
+    { r: 41.18, tube: 0.075, y: scaleWoodY(-4.18) },
+    { r: 42.74, tube: 0.075, y: scaleWoodY(-15.52) },
+    { r: 44.36, tube: 0.085, y: scaleWoodY(-16.92) },
   ];
   for (const spec of brassTrimSpecs) {
     const ringGeo = new THREE.TorusGeometry(spec.r, spec.tube, 8, radialSegs);
@@ -860,14 +919,14 @@ export function createSnowGlobeEnclosure(options: {
   }
 
   // Fine antique-brass beaded pearl trim nestled along the collar waist cove
-  const beadCount = isLow ? 40 : 96;
-  const beadGeo = new THREE.SphereGeometry(0.14, 8, 6);
+  const beadCount = isLow ? 44 : 96;
+  const beadGeo = new THREE.SphereGeometry(0.13, 8, 6);
   geometries.push(beadGeo);
   const beadInst = new THREE.InstancedMesh(beadGeo, brassMat, beadCount);
   const baseDummy = new THREE.Object3D();
   for (let i = 0; i < beadCount; i++) {
     const ang = (i / beadCount) * Math.PI * 2;
-    baseDummy.position.set(Math.sin(ang) * 40.14, -2.48, Math.cos(ang) * 40.14);
+    baseDummy.position.set(Math.sin(ang) * 40.15, scaleWoodY(-2.5), Math.cos(ang) * 40.15);
     baseDummy.rotation.set(0, 0, 0);
     baseDummy.scale.set(1, 0.85, 1);
     baseDummy.updateMatrix();
@@ -877,32 +936,42 @@ export function createSnowGlobeEnclosure(options: {
   beadInst.computeBoundingSphere();
   group.add(beadInst);
 
-  // 3b. Carved Wood Fluted Pilasters, Framed Panel Trim & Brass Rosette Medallions (360° around drum, framing the ribbon)
+  // 3b. Clean Turned Wood Pilasters & Framed Arched Panels (360° around the shorter drum)
   const baySlots = 16;
   const bayStep = (Math.PI * 2) / baySlots;
   const pilasterAngles: number[] = [];
   for (let i = 1; i <= baySlots - 2; i++) {
-    // Skip i=0 (+0.196) and i=15 (-0.196) so pilasters cleanly frame the front satin bow & tails
+    // Skip i=0 (+0.196) and i=15 (-0.196) so pilasters frame the front satin bow & tails
     pilasterAngles.push((i + 0.5) * bayStep);
   }
 
-  const pilasterGeo = new THREE.CylinderGeometry(0.26, 0.31, 9.2, 12);
-  const pilasterCapGeo = new THREE.SphereGeometry(0.36, 12, 10);
-  const pilasterBaseGeo = new THREE.CylinderGeometry(0.36, 0.42, 0.48, 12);
-  const brassCollarRingGeo = new THREE.TorusGeometry(0.33, 0.055, 8, 16);
+  // Smooth turned wood column sized proportionally for the 20% shorter drum
+  const balusterProfile: THREE.Vector2[] = [
+    new THREE.Vector2(0.0, -3.48),
+    new THREE.Vector2(0.38, -3.48),
+    new THREE.Vector2(0.4, -3.12),
+    new THREE.Vector2(0.28, -2.75),
+    new THREE.Vector2(0.32, -1.6),
+    new THREE.Vector2(0.36, 0.0),
+    new THREE.Vector2(0.3, 1.8),
+    new THREE.Vector2(0.25, 2.65),
+    new THREE.Vector2(0.38, 3.15),
+    new THREE.Vector2(0.4, 3.48),
+    new THREE.Vector2(0.0, 3.48),
+  ];
+  const pilasterGeo = new THREE.LatheGeometry(balusterProfile, isLow ? 12 : 18);
+  const brassCollarRingGeo = new THREE.TorusGeometry(0.31, 0.048, 8, 16);
   brassCollarRingGeo.rotateX(Math.PI / 2);
-  geometries.push(pilasterGeo, pilasterCapGeo, pilasterBaseGeo, brassCollarRingGeo);
+  geometries.push(pilasterGeo, brassCollarRingGeo);
 
   const pilasterInst = new THREE.InstancedMesh(pilasterGeo, darkWalnutTrimMat, pilasterAngles.length);
-  const pilasterCapInst = new THREE.InstancedMesh(pilasterCapGeo, darkWalnutTrimMat, pilasterAngles.length);
-  const pilasterBaseInst = new THREE.InstancedMesh(pilasterBaseGeo, darkWalnutTrimMat, pilasterAngles.length);
   const pilasterBrassInst = new THREE.InstancedMesh(brassCollarRingGeo, brassMat, pilasterAngles.length * 2);
 
   const yMid = (DRUM_Y_BOT + DRUM_Y_TOP) * 0.5;
   const rMid = drumRadiusAtY(yMid);
   const slopeTilt = Math.atan2(
-    drumRadiusAtY(DRUM_Y_BOT + 0.4) - drumRadiusAtY(DRUM_Y_TOP - 0.4),
-    DRUM_Y_TOP - DRUM_Y_BOT - 0.8
+    drumRadiusAtY(DRUM_Y_BOT + 0.32) - drumRadiusAtY(DRUM_Y_TOP - 0.32),
+    DRUM_Y_TOP - DRUM_Y_BOT - 0.64
   );
 
   for (let i = 0; i < pilasterAngles.length; i++) {
@@ -910,91 +979,116 @@ export function createSnowGlobeEnclosure(options: {
     const sinP = Math.sin(phi);
     const cosP = Math.cos(phi);
 
-    // Main turned wood pilaster column seated flush into the curved mahogany drum
     baseDummy.position.set(sinP * (rMid + 0.04), yMid, cosP * (rMid + 0.04));
     baseDummy.rotation.set(0, phi, 0);
     baseDummy.rotateX(-slopeTilt);
-    baseDummy.scale.set(1.0, 1.0, 0.72);
+    baseDummy.scale.set(1.0, 1.0, 0.7);
     baseDummy.updateMatrix();
     pilasterInst.setMatrixAt(i, baseDummy.matrix);
 
-    // Upper rounded capital
-    const rTop = drumRadiusAtY(DRUM_Y_TOP - 0.45);
-    baseDummy.position.set(sinP * (rTop + 0.06), DRUM_Y_TOP - 0.45, cosP * (rTop + 0.06));
-    baseDummy.rotation.set(0, phi, 0);
-    baseDummy.scale.set(1.05, 0.75, 0.72);
-    baseDummy.updateMatrix();
-    pilasterCapInst.setMatrixAt(i, baseDummy.matrix);
+    const rTop = drumRadiusAtY(DRUM_Y_TOP - 0.72);
+    const rBot = drumRadiusAtY(DRUM_Y_BOT + 0.72);
 
-    // Lower plinth foot block
-    const rBot = drumRadiusAtY(DRUM_Y_BOT + 0.45);
-    baseDummy.position.set(sinP * (rBot + 0.06), DRUM_Y_BOT + 0.45, cosP * (rBot + 0.06));
-    baseDummy.rotation.set(0, phi, 0);
-    baseDummy.scale.set(1.05, 1.0, 0.75);
-    baseDummy.updateMatrix();
-    pilasterBaseInst.setMatrixAt(i, baseDummy.matrix);
-
-    // Upper & lower brass ferrule collars on each pilaster
-    baseDummy.position.set(sinP * (rTop + 0.06), DRUM_Y_TOP - 0.72, cosP * (rTop + 0.06));
+    baseDummy.position.set(sinP * (rTop + 0.05), DRUM_Y_TOP - 0.72, cosP * (rTop + 0.05));
     baseDummy.rotation.set(0, phi, 0);
     baseDummy.rotateX(-slopeTilt);
-    baseDummy.scale.set(1.0, 1.0, 0.75);
+    baseDummy.scale.set(1.0, 1.0, 0.7);
     baseDummy.updateMatrix();
     pilasterBrassInst.setMatrixAt(i * 2, baseDummy.matrix);
 
-    baseDummy.position.set(sinP * (rBot + 0.06), DRUM_Y_BOT + 0.72, cosP * (rBot + 0.06));
+    baseDummy.position.set(sinP * (rBot + 0.05), DRUM_Y_BOT + 0.72, cosP * (rBot + 0.05));
     baseDummy.rotation.set(0, phi, 0);
     baseDummy.rotateX(-slopeTilt);
-    baseDummy.scale.set(1.0, 1.0, 0.75);
+    baseDummy.scale.set(1.0, 1.0, 0.7);
     baseDummy.updateMatrix();
     pilasterBrassInst.setMatrixAt(i * 2 + 1, baseDummy.matrix);
   }
   pilasterInst.instanceMatrix.needsUpdate = true;
-  pilasterCapInst.instanceMatrix.needsUpdate = true;
-  pilasterBaseInst.instanceMatrix.needsUpdate = true;
   pilasterBrassInst.instanceMatrix.needsUpdate = true;
   pilasterInst.computeBoundingSphere();
-  pilasterCapInst.computeBoundingSphere();
-  pilasterBaseInst.computeBoundingSphere();
   pilasterBrassInst.computeBoundingSphere();
-  group.add(pilasterInst, pilasterCapInst, pilasterBaseInst, pilasterBrassInst);
+  group.add(pilasterInst, pilasterBrassInst);
 
-  // Framed arched wood panel borders + ornate brass rosette medallions inside each architectural bay
+  // Clean Beveled Satin Wood Panel Frames + Slim Maple Marquetry Border + Brass Rosettes
   const panelAngles: number[] = [];
   for (let k = 2; k <= baySlots - 2; k++) {
     panelAngles.push(k * bayStep);
   }
-  const rosetteRingGeo = new THREE.TorusGeometry(0.95, 0.09, 8, 24);
-  const rosetteCoreGeo = new THREE.OctahedronGeometry(0.42, 1);
-  const panelFrameGeo = new THREE.TorusGeometry(2.35, 0.14, 8, 28);
-  geometries.push(rosetteRingGeo, rosetteCoreGeo, panelFrameGeo);
 
+  const createRoundedArchShape = (halfW: number, halfH: number, rCorner: number) => {
+    const s = new THREE.Shape();
+    s.moveTo(-halfW + rCorner, -halfH);
+    s.lineTo(halfW - rCorner, -halfH);
+    s.quadraticCurveTo(halfW, -halfH, halfW, -halfH + rCorner);
+    s.lineTo(halfW, halfH - rCorner * 1.45);
+    s.quadraticCurveTo(halfW, halfH, 0, halfH + 0.25);
+    s.quadraticCurveTo(-halfW, halfH, -halfW, halfH - rCorner * 1.45);
+    s.lineTo(-halfW, -halfH + rCorner);
+    s.quadraticCurveTo(-halfW, -halfH, -halfW + rCorner, -halfH);
+    return s;
+  };
+
+  const outerPanelShape = createRoundedArchShape(3.55, 2.48, 0.55);
+  const outerHolePath = createRoundedArchShape(2.96, 1.94, 0.38);
+  outerPanelShape.holes.push(outerHolePath);
+  const panelFrameGeo = new THREE.ExtrudeGeometry(outerPanelShape, {
+    depth: 0.3,
+    bevelEnabled: true,
+    bevelThickness: 0.08,
+    bevelSize: 0.08,
+    bevelSegments: 2,
+  });
+  panelFrameGeo.translate(0, 0, -0.18);
+
+  const mapleFrameShape = createRoundedArchShape(2.98, 1.96, 0.39);
+  const mapleHolePath = createRoundedArchShape(2.8, 1.78, 0.32);
+  mapleFrameShape.holes.push(mapleHolePath);
+  const mapleBorderGeo = new THREE.ExtrudeGeometry(mapleFrameShape, {
+    depth: 0.22,
+    bevelEnabled: false,
+  });
+  mapleBorderGeo.translate(0, 0, -0.1);
+
+  const innerPanelShape = createRoundedArchShape(2.82, 1.8, 0.32);
+  const innerPanelGeo = new THREE.ExtrudeGeometry(innerPanelShape, {
+    depth: 0.2,
+    bevelEnabled: false,
+  });
+  innerPanelGeo.translate(0, 0, -0.12);
+
+  const rosetteRingGeo = new THREE.TorusGeometry(0.76, 0.075, 8, 24);
+  const rosetteCoreGeo = new THREE.OctahedronGeometry(0.34, 1);
+
+  geometries.push(panelFrameGeo, mapleBorderGeo, innerPanelGeo, rosetteRingGeo, rosetteCoreGeo);
+
+  const panelFrameInst = new THREE.InstancedMesh(panelFrameGeo, darkWalnutTrimMat, panelAngles.length);
+  const mapleBorderInst = new THREE.InstancedMesh(mapleBorderGeo, mapleInlayMat, panelAngles.length);
+  const innerPanelInst = new THREE.InstancedMesh(innerPanelGeo, recessedPanelMat, panelAngles.length);
   const rosetteRingInst = new THREE.InstancedMesh(rosetteRingGeo, brassMat, panelAngles.length);
   const rosetteCoreInst = new THREE.InstancedMesh(rosetteCoreGeo, brassMat, panelAngles.length);
-  const panelFrameInst = new THREE.InstancedMesh(panelFrameGeo, darkWalnutTrimMat, panelAngles.length);
 
   for (let i = 0; i < panelAngles.length; i++) {
     const phi = panelAngles[i];
     const sinP = Math.sin(phi);
     const cosP = Math.cos(phi);
 
-    // Carved oval wood inlay frame seated cleanly into the curved mahogany drum bay
-    baseDummy.position.set(sinP * (rMid - 0.04), yMid, cosP * (rMid - 0.04));
+    baseDummy.position.set(sinP * (rMid + 0.04), yMid, cosP * (rMid + 0.04));
     baseDummy.rotation.set(0, phi, 0);
     baseDummy.rotateX(-slopeTilt);
-    baseDummy.scale.set(1.38, 1.48, 0.78);
+    baseDummy.scale.set(1.0, 1.0, 1.0);
     baseDummy.updateMatrix();
     panelFrameInst.setMatrixAt(i, baseDummy.matrix);
+    mapleBorderInst.setMatrixAt(i, baseDummy.matrix);
+    innerPanelInst.setMatrixAt(i, baseDummy.matrix);
 
-    // Brass medallion ring & faceted center boss
-    baseDummy.position.set(sinP * (rMid + 0.03), yMid, cosP * (rMid + 0.03));
+    baseDummy.position.set(sinP * (rMid + 0.18), yMid, cosP * (rMid + 0.18));
     baseDummy.rotation.set(0, phi, 0);
     baseDummy.rotateX(-slopeTilt);
     baseDummy.scale.set(1.0, 1.0, 0.58);
     baseDummy.updateMatrix();
     rosetteRingInst.setMatrixAt(i, baseDummy.matrix);
 
-    baseDummy.position.set(sinP * (rMid + 0.06), yMid, cosP * (rMid + 0.06));
+    baseDummy.position.set(sinP * (rMid + 0.21), yMid, cosP * (rMid + 0.21));
     baseDummy.rotation.set(0, phi, 0);
     baseDummy.rotateX(-slopeTilt);
     baseDummy.rotateZ(Math.PI * 0.25);
@@ -1003,41 +1097,112 @@ export function createSnowGlobeEnclosure(options: {
     rosetteCoreInst.setMatrixAt(i, baseDummy.matrix);
   }
   panelFrameInst.instanceMatrix.needsUpdate = true;
+  mapleBorderInst.instanceMatrix.needsUpdate = true;
+  innerPanelInst.instanceMatrix.needsUpdate = true;
   rosetteRingInst.instanceMatrix.needsUpdate = true;
   rosetteCoreInst.instanceMatrix.needsUpdate = true;
   panelFrameInst.computeBoundingSphere();
+  mapleBorderInst.computeBoundingSphere();
+  innerPanelInst.computeBoundingSphere();
   rosetteRingInst.computeBoundingSphere();
   rosetteCoreInst.computeBoundingSphere();
-  group.add(panelFrameInst, rosetteRingInst, rosetteCoreInst);
+  group.add(panelFrameInst, mapleBorderInst, innerPanelInst, rosetteRingInst, rosetteCoreInst);
 
-  // 3c. Twelve Turned Mahogany & Brass Bun Feet supporting the base plinth
+  // Front Showcase Bay: Clean Wood Frame & Engraved Brass Nameplate (centered between ribbon tails)
+  const plaqueGroup = new THREE.Group();
+  const yPlaque = scaleWoodY(-9.45);
+  const rPlaque = drumRadiusAtY(yPlaque) + 0.06;
+  plaqueGroup.position.set(0, yPlaque, rPlaque);
+  plaqueGroup.rotation.set(-slopeTilt, 0, 0);
+
+  const escutcheonShape = createRoundedArchShape(3.65, 1.62, 0.38);
+  const escutcheonGeo = new THREE.ExtrudeGeometry(escutcheonShape, {
+    depth: 0.34,
+    bevelEnabled: true,
+    bevelThickness: 0.08,
+    bevelSize: 0.07,
+    bevelSegments: 2,
+  });
+  escutcheonGeo.translate(0, 0, -0.2);
+
+  const escutcheonInlayShape = createRoundedArchShape(3.26, 1.36, 0.28);
+  const escutcheonInlayHole = createRoundedArchShape(3.1, 1.22, 0.22);
+  escutcheonInlayShape.holes.push(escutcheonInlayHole);
+  const escutcheonInlayGeo = new THREE.ExtrudeGeometry(escutcheonInlayShape, {
+    depth: 0.26,
+    bevelEnabled: false,
+  });
+  escutcheonInlayGeo.translate(0, 0, -0.02);
+
+  const plaquePlateGeo = new THREE.BoxGeometry(5.65, 2.32, 0.12);
+  geometries.push(escutcheonGeo, escutcheonInlayGeo, plaquePlateGeo);
+
+  const escutcheonMesh = new THREE.Mesh(escutcheonGeo, darkWalnutTrimMat);
+  const escutcheonInlayMesh = new THREE.Mesh(escutcheonInlayGeo, mapleInlayMat);
+  const plaquePlateMesh = new THREE.Mesh(plaquePlateGeo, [
+    brassMat,
+    brassMat,
+    brassMat,
+    brassMat,
+    plaqueFaceMat,
+    brassMat,
+  ]);
+  plaquePlateMesh.position.z = 0.24;
+
+  plaqueGroup.add(escutcheonMesh, escutcheonInlayMesh, plaquePlateMesh);
+  group.add(plaqueGroup);
+
+  // 3c. Twelve Smooth Turned Walnut & Brass-Collared Bun Feet supporting the base plinth (-20% height)
   const footCount = 12;
-  const bunFootGeo = new THREE.SphereGeometry(1.45, 16, 12);
-  const footFerruleGeo = new THREE.CylinderGeometry(1.05, 1.18, 0.34, 16);
-  geometries.push(bunFootGeo, footFerruleGeo);
+  const bunFootProfile: THREE.Vector2[] = [
+    new THREE.Vector2(0.0, -0.76),
+    new THREE.Vector2(0.84, -0.76),
+    new THREE.Vector2(1.22, -0.64),
+    new THREE.Vector2(1.68, -0.34),
+    new THREE.Vector2(1.74, -0.02),
+    new THREE.Vector2(1.5, 0.28),
+    new THREE.Vector2(1.12, 0.48),
+    new THREE.Vector2(1.2, 0.58),
+    new THREE.Vector2(0.0, 0.58),
+  ];
+  const bunFootGeo = new THREE.LatheGeometry(bunFootProfile, isLow ? 16 : 24);
+  const footFerruleGeo = new THREE.CylinderGeometry(1.12, 1.22, 0.26, 16);
+  const footShoeGeo = new THREE.CylinderGeometry(0.92, 0.86, 0.14, 16);
+  geometries.push(bunFootGeo, footFerruleGeo, footShoeGeo);
+
   const bunFootInst = new THREE.InstancedMesh(bunFootGeo, darkWalnutTrimMat, footCount);
   const footFerruleInst = new THREE.InstancedMesh(footFerruleGeo, brassMat, footCount);
+  const footShoeInst = new THREE.InstancedMesh(footShoeGeo, brassMat, footCount);
   for (let i = 0; i < footCount; i++) {
     const phi = ((i + 0.5) / footCount) * Math.PI * 2;
-    const fx = Math.sin(phi) * 42.6;
-    const fz = Math.cos(phi) * 42.6;
-    baseDummy.position.set(fx, -19.2, fz);
+    const fx = Math.sin(phi) * 42.65;
+    const fz = Math.cos(phi) * 42.65;
+
+    baseDummy.position.set(fx, scaleWoodY(-19.48), fz);
     baseDummy.rotation.set(0, phi, 0);
-    baseDummy.scale.set(1.2, 0.65, 1.2);
+    baseDummy.scale.set(1.06, 1.0, 1.06);
     baseDummy.updateMatrix();
     bunFootInst.setMatrixAt(i, baseDummy.matrix);
 
-    baseDummy.position.set(fx, -18.78, fz);
+    baseDummy.position.set(fx, scaleWoodY(-18.88), fz);
     baseDummy.rotation.set(0, phi, 0);
     baseDummy.scale.set(1.0, 1.0, 1.0);
     baseDummy.updateMatrix();
     footFerruleInst.setMatrixAt(i, baseDummy.matrix);
+
+    baseDummy.position.set(fx, scaleWoodY(-20.36), fz);
+    baseDummy.rotation.set(0, phi, 0);
+    baseDummy.scale.set(1.0, 1.0, 1.0);
+    baseDummy.updateMatrix();
+    footShoeInst.setMatrixAt(i, baseDummy.matrix);
   }
   bunFootInst.instanceMatrix.needsUpdate = true;
   footFerruleInst.instanceMatrix.needsUpdate = true;
+  footShoeInst.instanceMatrix.needsUpdate = true;
   bunFootInst.computeBoundingSphere();
   footFerruleInst.computeBoundingSphere();
-  group.add(bunFootInst, footFerruleInst);
+  footShoeInst.computeBoundingSphere();
+  group.add(bunFootInst, footFerruleInst, footShoeInst);
 
   // 4. Crimson Satin Ribbon Band, Central Knot, Sculpted 3D Bow Loops & Swallowtail Tails
   const ribbonGroup = new THREE.Group();
@@ -1223,15 +1388,15 @@ export function createSnowGlobeEnclosure(options: {
     ribbonGroup.add(loopMesh);
   }
 
-  // 4d. Two Flowing Swallowtail Tails draping gracefully over the glossy mahogany drum
+  // 4d. Two Flowing Swallowtail Tails draping gracefully over the 20% shorter wooden drum
   for (const side of [-1, 1] as const) {
     const tailPoints = [
-      cylToVec(0.022 * side, -0.95, 40.65),
-      cylToVec(0.075 * side, -2.55, 42.15),
-      cylToVec(0.145 * side, -5.25, 41.85),
-      cylToVec(0.205 * side, -8.85, 42.45),
-      cylToVec(0.255 * side, -12.45, 42.95),
-      cylToVec(0.295 * side, -15.35, 43.25),
+      cylToVec(0.022 * side, -0.85, 40.65),
+      cylToVec(0.075 * side, -2.12, 42.15),
+      cylToVec(0.145 * side, -4.28, 41.85),
+      cylToVec(0.205 * side, -7.16, 42.35),
+      cylToVec(0.255 * side, -10.04, 42.85),
+      cylToVec(0.295 * side, -12.35, 43.15),
     ];
     const tailCurve = new THREE.CatmullRomCurve3(tailPoints, false, 'centripetal', 0.5);
     const tailSteps = isLow ? 34 : 52;
@@ -1316,6 +1481,7 @@ export function createSnowGlobeEnclosure(options: {
   glassDome.name = 'Domo_De_Vidro';
   glassDome.position.set(0, SNOW_GLOBE_CENTER_Y, 0);
   glassDome.renderOrder = 20;
+  glassDome.frustumCulled = false;
   glassDome.castShadow = false;
   glassDome.receiveShadow = false;
   group.add(glassDome);
@@ -1325,7 +1491,7 @@ export function createSnowGlobeEnclosure(options: {
     glassDome,
     setInsideView: (inside: boolean) => {
       glassDome.visible = true;
-      glassMat.side = inside ? THREE.DoubleSide : THREE.FrontSide;
+      glassMat.side = inside ? THREE.BackSide : THREE.FrontSide;
       glassMat.uniforms.uInside.value = inside ? 1.0 : 0.0;
     },
     update: (elapsedSeconds: number) => {

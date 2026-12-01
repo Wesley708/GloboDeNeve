@@ -45,14 +45,27 @@ const _raycaster = new THREE.Raycaster();
 const _pointer = new THREE.Vector2();
 
 function detectSoftwareWebGL(): boolean {
-  const probeCanvas = document.createElement('canvas');
-  const gl = probeCanvas.getContext('webgl2');
-  if (!gl) return true;
-  const ext = gl.getExtension('WEBGL_debug_renderer_info');
-  const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
-  const gpu = String(gl.getParameter(param));
-  gl.getExtension('WEBGL_lose_context')?.loseContext();
-  return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  try {
+    const probeCanvas = document.createElement('canvas');
+    probeCanvas.width = 1;
+    probeCanvas.height = 1;
+    const gl =
+      probeCanvas.getContext('webgl2', { failIfMajorPerformanceCaveat: false }) ||
+      probeCanvas.getContext('webgl', { failIfMajorPerformanceCaveat: false });
+    if (!gl) {
+      probeCanvas.width = 0;
+      probeCanvas.height = 0;
+      return true;
+    }
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param) || '');
+    probeCanvas.width = 0;
+    probeCanvas.height = 0;
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return true;
+  }
 }
 
 export const DieViewport = forwardRef<DieViewportHandle, DieViewportProps>(function DieViewport(
@@ -103,17 +116,29 @@ export const DieViewport = forwardRef<DieViewportHandle, DieViewportProps>(funct
     if (!container) return;
 
     const isSoftwareGl = detectSoftwareWebGL();
-    let renderer: THREE.WebGLRenderer;
-
+    let maybeRenderer: THREE.WebGLRenderer | null = null;
     try {
-      renderer = new THREE.WebGLRenderer({
+      maybeRenderer = new THREE.WebGLRenderer({
         antialias: !isSoftwareGl,
         powerPreference: 'high-performance',
       });
     } catch {
-      setWebglError('Não foi possível inicializar o contexto WebGL2 neste navegador.');
+      try {
+        maybeRenderer = new THREE.WebGLRenderer({
+          antialias: false,
+          powerPreference: 'default',
+          failIfMajorPerformanceCaveat: false,
+        });
+      } catch {
+        maybeRenderer = null;
+      }
+    }
+
+    if (!maybeRenderer) {
+      setWebglError('Não foi possível inicializar o contexto WebGL neste navegador.');
       return;
     }
+    const renderer: THREE.WebGLRenderer = maybeRenderer;
 
     const width = container.clientWidth || window.innerWidth;
     const height = container.clientHeight || window.innerHeight;
@@ -131,11 +156,16 @@ export const DieViewport = forwardRef<DieViewportHandle, DieViewportProps>(funct
 
     container.appendChild(renderer.domElement);
 
+    let contextLost = false;
     const onContextLost = (e: Event) => {
       e.preventDefault();
+      contextLost = true;
+      cancelAnimationFrame(frameId);
+      clearTimeout(frameId);
       setWebglError('Contexto WebGL perdido. Recarregue a página para restaurar a visualização 3D.');
     };
     const onContextRestored = () => {
+      contextLost = false;
       setWebglError(null);
       requestRender();
     };
@@ -229,10 +259,6 @@ export const DieViewport = forwardRef<DieViewportHandle, DieViewportProps>(funct
     // Default presentation tilt (Face 6 slightly angled or Face 1 up)
     rig.dieAssembly.quaternion.copy(DIE_FACES[0].topQuaternion);
 
-    if (!isSoftwareGl) {
-      renderer.compile(scene, camera);
-    }
-
     // Animation & Render Scheduling State
     let frameId = 0;
     let loopRunning = false;
@@ -259,10 +285,19 @@ export const DieViewport = forwardRef<DieViewportHandle, DieViewportProps>(funct
     };
 
     function afterDraw(cb: () => void) {
+      if (contextLost) return;
       const gl = renderer.getContext() as WebGL2RenderingContext;
+      if (!gl || gl.isContextLost() || typeof gl.fenceSync !== 'function') {
+        frameId = window.setTimeout(cb, 80);
+        return;
+      }
       const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
       gl.flush();
       const poll = () => {
+        if (contextLost || gl.isContextLost()) {
+          if (sync) gl.deleteSync(sync);
+          return;
+        }
         const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
         if (state === gl.UNSIGNALED) {
           frameId = window.setTimeout(poll, 5);
@@ -275,7 +310,7 @@ export const DieViewport = forwardRef<DieViewportHandle, DieViewportProps>(funct
     }
 
     function requestRender() {
-      if (loopRunning) return;
+      if (loopRunning || contextLost) return;
       if (renderBusy) {
         renderDirty = true;
         return;
@@ -283,6 +318,10 @@ export const DieViewport = forwardRef<DieViewportHandle, DieViewportProps>(funct
       renderBusy = true;
       frameId = requestAnimationFrame(() => {
         renderDirty = false;
+        if (contextLost || renderer.getContext().isContextLost()) {
+          renderBusy = false;
+          return;
+        }
         controls.update();
         renderer.render(scene, camera);
         const done = () => {
@@ -396,6 +435,10 @@ export const DieViewport = forwardRef<DieViewportHandle, DieViewportProps>(funct
     }
 
     function tick() {
+      if (contextLost || renderer.getContext().isContextLost()) {
+        loopRunning = false;
+        return;
+      }
       const now = performance.now();
       const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
       lastTime = now;

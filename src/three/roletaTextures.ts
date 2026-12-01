@@ -539,6 +539,97 @@ export function createSnowflakeSpriteTexture(): THREE.CanvasTexture {
   return texture;
 }
 
+export function createSnowGlowSpriteTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d')!;
+  const grad = ctx.createRadialGradient(64, 64, 4, 64, 64, 62);
+  grad.addColorStop(0, 'rgba(255, 255, 255, 0.95)');
+  grad.addColorStop(0.24, 'rgba(224, 242, 254, 0.72)');
+  grad.addColorStop(0.55, 'rgba(186, 230, 253, 0.28)');
+  grad.addColorStop(1, 'rgba(186, 230, 253, 0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 128, 128);
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.needsUpdate = true;
+  return texture;
+}
+
+export function createSnowballTrailPuffTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d')!;
+
+  const puffs = [
+    { x: 64, y: 64, r: 48, a: 0.85 },
+    { x: 50, y: 54, r: 38, a: 0.68 },
+    { x: 78, y: 56, r: 35, a: 0.65 },
+    { x: 58, y: 76, r: 39, a: 0.68 },
+    { x: 74, y: 74, r: 34, a: 0.62 },
+  ];
+  for (const p of puffs) {
+    const grad = ctx.createRadialGradient(p.x, p.y, 2, p.x, p.y, p.r);
+    grad.addColorStop(0, `rgba(255, 255, 255, ${p.a})`);
+    grad.addColorStop(0.45, `rgba(240, 248, 255, ${p.a * 0.72})`);
+    grad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.needsUpdate = true;
+  return texture;
+}
+
+export function createStarSparkleTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 64;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d')!;
+  const cx = 32;
+  const cy = 32;
+
+  // Center radial glow
+  const grad = ctx.createRadialGradient(cx, cy, 1, cx, cy, 26);
+  grad.addColorStop(0, 'rgba(255, 255, 255, 1)');
+  grad.addColorStop(0.32, 'rgba(235, 248, 255, 0.75)');
+  grad.addColorStop(1, 'rgba(186, 230, 253, 0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 64, 64);
+
+  // 4-point diamond star cross
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.96)';
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - 28);
+  ctx.quadraticCurveTo(cx, cy, cx + 28, cy);
+  ctx.quadraticCurveTo(cx, cy, cx, cy + 28);
+  ctx.quadraticCurveTo(cx, cy, cx - 28, cy);
+  ctx.quadraticCurveTo(cx, cy, cx, cy - 28);
+  ctx.fill();
+
+  // Diagonal mini points
+  ctx.fillStyle = 'rgba(224, 242, 254, 0.68)';
+  ctx.beginPath();
+  ctx.moveTo(cx - 13, cy - 13);
+  ctx.quadraticCurveTo(cx, cy, cx + 13, cy - 13);
+  ctx.quadraticCurveTo(cx, cy, cx + 13, cy + 13);
+  ctx.quadraticCurveTo(cx, cy, cx - 13, cy + 13);
+  ctx.quadraticCurveTo(cx, cy, cx - 13, cy - 13);
+  ctx.fill();
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.needsUpdate = true;
+  return texture;
+}
+
 export function createMistSpriteTexture(): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 128;
@@ -1346,11 +1437,219 @@ export interface OwlPlumagePalette {
   grainLight: string;
   grainDark: string;
   barRgb: string;
+  tipRgb?: string;
+  discCenter?: string;
+  discMid?: string;
+  discRim?: string;
+  quillRgb?: string;
   barDensity?: number;
   keepFrontClean?: boolean;
 }
 
 export function createSnowOwlPlumageTexture(
+  maxAnisotropy = 4,
+  palette?: OwlPlumagePalette
+): THREE.CanvasTexture {
+  const size = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+
+  const pal: OwlPlumagePalette = palette ?? {
+    top: '#eef4fa',
+    mid: '#e2eaf3',
+    bottom: '#d2dde9',
+    grainLight: 'rgba(255,255,255,0.34)',
+    grainDark: 'rgba(130,148,168,0.20)',
+    barRgb: '56, 66, 82',
+    tipRgb: '255, 255, 255',
+    barDensity: 0.78,
+    keepFrontClean: true,
+  };
+
+  // Rich base plumage gradient
+  const bg = ctx.createLinearGradient(0, 0, 0, size);
+  bg.addColorStop(0, pal.top);
+  bg.addColorStop(0.5, pal.mid);
+  bg.addColorStop(1, pal.bottom);
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, size, size);
+
+  // Subtle darker dorsal shading along the back (u around 0.5) & warmer bright chest (u near 0/1)
+  const dorsalShade = ctx.createLinearGradient(0, 0, size, 0);
+  dorsalShade.addColorStop(0.0, 'rgba(255, 252, 246, 0.16)');
+  dorsalShade.addColorStop(0.24, 'rgba(0, 0, 0, 0.04)');
+  dorsalShade.addColorStop(0.5, 'rgba(18, 22, 30, 0.18)');
+  dorsalShade.addColorStop(0.76, 'rgba(0, 0, 0, 0.04)');
+  dorsalShade.addColorStop(1.0, 'rgba(255, 252, 246, 0.16)');
+  ctx.fillStyle = dorsalShade;
+  ctx.fillRect(0, 0, size, size);
+
+  // Fine feather-barbule vertical grain
+  for (let i = 0; i < 1100; i++) {
+    const h1 = Math.sin(i * 17.31) * 43758.5453;
+    const h2 = Math.sin(i * 53.17) * 43758.5453;
+    const x = (h1 - Math.floor(h1)) * size;
+    const y = (h2 - Math.floor(h2)) * size;
+    ctx.strokeStyle = i % 2 === 0 ? pal.grainLight : pal.grainDark;
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + ((i % 3) - 1) * 2.5, y + 12);
+    ctx.stroke();
+  }
+
+  // Layered overlapping scalloped contour feathers (wrap seamlessly around U = 0/1)
+  const rows = 18;
+  const cols = 20;
+  const skipCutoff = 1 - (pal.barDensity ?? 0.78);
+  const keepFront = pal.keepFrontClean !== false;
+  const tipRgb = pal.tipRgb ?? '255, 252, 248';
+
+  for (let r = 1; r < rows; r++) {
+    const v = 1 - r / rows;
+    if (v > 0.92 || v < 0.08) continue;
+    const cy = (r / rows) * size;
+    const rowShift = (r % 2) * (size / cols) * 0.5;
+    const featherW = (size / cols) * 1.18;
+    const featherH = (size / rows) * 1.48;
+
+    for (let c = -1; c <= cols; c++) {
+      const cx = (c / cols) * size + rowShift;
+      const u = ((cx / size) % 1 + 1) % 1;
+      const distFromFront = Math.min(u, 1 - u);
+      const hash = Math.sin((r * 29 + ((c + cols) % cols) * 47) * 12.9898) * 43758.5453;
+      const rnd = hash - Math.floor(hash);
+
+      // Soft scalloped feather shadow base
+      ctx.save();
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, featherW * 0.52, featherH * 0.56, 0, 0, Math.PI);
+      ctx.strokeStyle = `rgba(${pal.barRgb}, ${(0.12 + distFromFront * 0.16).toFixed(2)})`;
+      ctx.lineWidth = 2.0;
+      ctx.stroke();
+
+      // Delicate pale frosted feather edge & central shaft
+      ctx.beginPath();
+      ctx.ellipse(cx, cy - 1.5, featherW * 0.48, featherH * 0.5, 0, 0.1 * Math.PI, 0.9 * Math.PI);
+      ctx.strokeStyle = `rgba(${tipRgb}, ${(0.22 + rnd * 0.2).toFixed(2)})`;
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+
+      ctx.strokeStyle = `rgba(${tipRgb}, 0.24)`;
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - featherH * 0.35);
+      ctx.lineTo(cx, cy + featherH * 0.42);
+      ctx.stroke();
+
+      // Distinctive owl crescent barring / heart-flecks
+      const allowBar = !keepFront || distFromFront >= 0.12;
+      if (allowBar && rnd >= skipCutoff) {
+        const barAlpha = keepFront
+          ? Math.min(0.84, 0.36 + Math.max(0, distFromFront - 0.1) * 0.9)
+          : Math.min(0.82, 0.32 + distFromFront * 0.72);
+        ctx.strokeStyle = `rgba(${pal.barRgb}, ${barAlpha.toFixed(2)})`;
+        ctx.lineWidth = 3.2;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(
+          cx,
+          cy - featherH * 0.08,
+          featherW * (0.28 + rnd * 0.14),
+          0.22 * Math.PI,
+          0.78 * Math.PI
+        );
+        ctx.stroke();
+
+        // Subtle dark fleck tip on chest/flank feathers for tawny/ash/barred owls
+        if (!keepFront && distFromFront < 0.22 && rnd > 0.45) {
+          ctx.fillStyle = `rgba(${pal.barRgb}, ${(barAlpha * 0.65).toFixed(2)})`;
+          ctx.beginPath();
+          ctx.moveTo(cx, cy + featherH * 0.36);
+          ctx.lineTo(cx - 3.2, cy + featherH * 0.14);
+          ctx.lineTo(cx + 3.2, cy + featherH * 0.14);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.anisotropy = maxAnisotropy;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+export function createOwlFacialDiscTexture(
+  maxAnisotropy = 4,
+  palette?: OwlPlumagePalette
+): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const cx = size * 0.5;
+  const cy = size * 0.5;
+
+  const centerCol = palette?.discCenter ?? '#f7f9fc';
+  const midCol = palette?.discMid ?? '#e4ebf2';
+  const rimCol = palette?.discRim ?? '#647082';
+  const barRgb = palette?.barRgb ?? '56, 66, 82';
+
+  // Soft concave orbital shading -> bright feather ring -> dark facial disc border
+  const radGrad = ctx.createRadialGradient(cx, cy, 10, cx, cy, size * 0.49);
+  radGrad.addColorStop(0.0, centerCol);
+  radGrad.addColorStop(0.45, midCol);
+  radGrad.addColorStop(0.76, centerCol);
+  radGrad.addColorStop(0.92, rimCol);
+  radGrad.addColorStop(1.0, midCol);
+  ctx.fillStyle = radGrad;
+  ctx.fillRect(0, 0, size, size);
+
+  // Fine radiating facial-disc feather rays fanning outward from the eye socket
+  const rayCount = 84;
+  for (let i = 0; i < rayCount; i++) {
+    const ang = (i / rayCount) * Math.PI * 2;
+    const h = Math.sin(i * 31.7) * 43758.5453;
+    const rnd = h - Math.floor(h);
+    const r0 = 18 + rnd * 12;
+    const r1 = 104 + rnd * 16;
+    ctx.strokeStyle =
+      i % 2 === 0
+        ? `rgba(255, 255, 255, ${(0.18 + rnd * 0.18).toFixed(2)})`
+        : `rgba(${barRgb}, ${(0.14 + rnd * 0.18).toFixed(2)})`;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(ang) * r0, cy + Math.sin(ang) * r0);
+    ctx.lineTo(cx + Math.cos(ang) * r1, cy + Math.sin(ang) * r1);
+    ctx.stroke();
+  }
+
+  // Subtle speckled dark outer ruff ring
+  ctx.strokeStyle = `rgba(${barRgb}, 0.42)`;
+  ctx.lineWidth = 6;
+  ctx.setLineDash([4, 5]);
+  ctx.beginPath();
+  ctx.arc(cx, cy, size * 0.43, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = maxAnisotropy;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+export function createOwlWingFeatherTexture(
   maxAnisotropy = 4,
   palette?: OwlPlumagePalette
 ): THREE.CanvasTexture {
@@ -1360,73 +1659,70 @@ export function createSnowOwlPlumageTexture(
   canvas.height = size;
   const ctx = canvas.getContext('2d')!;
 
-  const pal: OwlPlumagePalette = palette ?? {
-    top: '#eef3f9',
-    mid: '#e5ebf2',
-    bottom: '#dce3ec',
-    grainLight: 'rgba(255,255,255,0.28)',
-    grainDark: 'rgba(155,168,185,0.16)',
-    barRgb: '66, 75, 90',
-    barDensity: 0.76,
-    keepFrontClean: true,
-  };
+  const baseTop = palette?.top ?? '#eef3f9';
+  const baseMid = palette?.mid ?? '#dce4ee';
+  const baseBot = palette?.bottom ?? '#c4cfdd';
+  const barRgb = palette?.barRgb ?? '52, 60, 74';
+  const quillRgb = palette?.quillRgb ?? '240, 236, 228';
 
-  // Soft plumage gradient
-  const bg = ctx.createLinearGradient(0, 0, 0, size);
-  bg.addColorStop(0, pal.top);
-  bg.addColorStop(0.55, pal.mid);
-  bg.addColorStop(1, pal.bottom);
-  ctx.fillStyle = bg;
+  const grad = ctx.createLinearGradient(0, 0, 0, size);
+  grad.addColorStop(0.0, baseTop);
+  grad.addColorStop(0.6, baseMid);
+  grad.addColorStop(1.0, baseBot);
+  ctx.fillStyle = grad;
   ctx.fillRect(0, 0, size, size);
 
-  // Delicate feather-barbule vertical grain
-  for (let i = 0; i < 420; i++) {
-    const h1 = Math.sin(i * 17.31) * 43758.5453;
-    const h2 = Math.sin(i * 53.17) * 43758.5453;
-    const x = (h1 - Math.floor(h1)) * size;
-    const y = (h2 - Math.floor(h2)) * size;
-    ctx.strokeStyle = i % 2 === 0 ? pal.grainLight : pal.grainDark;
-    ctx.lineWidth = 1;
+  // Subtle pale feather vane margin highlights
+  const sideGrad = ctx.createLinearGradient(0, 0, size, 0);
+  sideGrad.addColorStop(0.0, 'rgba(255, 255, 255, 0.22)');
+  sideGrad.addColorStop(0.25, 'rgba(255, 255, 255, 0.0)');
+  sideGrad.addColorStop(0.75, 'rgba(255, 255, 255, 0.0)');
+  sideGrad.addColorStop(1.0, 'rgba(255, 255, 255, 0.22)');
+  ctx.fillStyle = sideGrad;
+  ctx.fillRect(0, 0, size, size);
+
+  // Natural raptor barring bands across the feather blade
+  const bandCount = 5;
+  for (let b = 0; b < bandCount; b++) {
+    const by = size * (0.18 + b * 0.175);
+    const bandH = 14 + (b % 2) * 5;
+    const g = ctx.createLinearGradient(0, by - bandH, 0, by + bandH);
+    g.addColorStop(0, `rgba(${barRgb}, 0)`);
+    g.addColorStop(0.35, `rgba(${barRgb}, 0.56)`);
+    g.addColorStop(0.65, `rgba(${barRgb}, 0.62)`);
+    g.addColorStop(1, `rgba(${barRgb}, 0)`);
+    ctx.fillStyle = g;
     ctx.beginPath();
-    ctx.moveTo(x, y);
-    ctx.lineTo(x + (i % 3 - 1) * 2, y + 8);
+    ctx.moveTo(0, by + 6);
+    ctx.quadraticCurveTo(size * 0.5, by - 10, size, by + 6);
+    ctx.lineTo(size, by + bandH);
+    ctx.quadraticCurveTo(size * 0.5, by + bandH - 12, 0, by + bandH);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // Fine diagonal feather barbules angling cleanly from the central quill shaft
+  ctx.strokeStyle = `rgba(${barRgb}, 0.20)`;
+  ctx.lineWidth = 1.2;
+  for (let y = 12; y < size - 8; y += 5) {
+    ctx.beginPath();
+    ctx.moveTo(size * 0.5, y);
+    ctx.lineTo(8, y + 18);
+    ctx.moveTo(size * 0.5, y);
+    ctx.lineTo(size - 8, y + 18);
     ctx.stroke();
   }
 
-  // Crescent feather barring along flanks & back (u around 0.18..0.82)
-  // Note: LatheGeometry has u=0/1 at front (+Z) and u=0.5 at back (-Z)
-  const rows = 13;
-  const cols = 16;
-  const skipCutoff = 1 - (pal.barDensity ?? 0.76);
-  const keepFront = pal.keepFrontClean !== false;
-  for (let r = 2; r < rows - 2; r++) {
-    const v = 1 - r / rows;
-    const cy = (r / rows) * size;
-    const rowShift = (r % 2) * (size / cols) * 0.5;
-    for (let c = 0; c < cols; c++) {
-      const cx = (c / cols) * size + rowShift;
-      const u = cx / size;
-      const distFromFront = Math.min(u, 1 - u);
-      if ((keepFront && distFromFront < 0.14) || v > 0.86 || v < 0.14) continue;
-      const hash = Math.sin((r * 23 + c * 41) * 12.9898) * 43758.5453;
-      const rnd = hash - Math.floor(hash);
-      if (rnd < skipCutoff) continue;
-
-      const barW = 7 + rnd * 6;
-      const alpha = 0.42 + Math.max(0, distFromFront - 0.1) * 0.72;
-      ctx.strokeStyle = `rgba(${pal.barRgb}, ${Math.min(0.82, alpha).toFixed(2)})`;
-      ctx.lineWidth = 2.6;
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.arc(cx, cy - 2, barW * 0.65, 0.25 * Math.PI, 0.75 * Math.PI);
-      ctx.stroke();
-    }
-  }
+  // Crisp central feather shaft (rachis)
+  const shaftGrad = ctx.createLinearGradient(size * 0.47, 0, size * 0.53, 0);
+  shaftGrad.addColorStop(0, `rgba(${barRgb}, 0.25)`);
+  shaftGrad.addColorStop(0.5, `rgba(${quillRgb}, 0.92)`);
+  shaftGrad.addColorStop(1, `rgba(${barRgb}, 0.25)`);
+  ctx.fillStyle = shaftGrad;
+  ctx.fillRect(size * 0.482, 0, size * 0.036, size * 0.94);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.ClampToEdgeWrapping;
   tex.anisotropy = maxAnisotropy;
   tex.needsUpdate = true;
   return tex;
