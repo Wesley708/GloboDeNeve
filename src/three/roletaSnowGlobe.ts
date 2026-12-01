@@ -28,6 +28,7 @@ const GLASS_DOME_VERT = /* glsl */ `
 
 const GLASS_DOME_FRAG = /* glsl */ `
   uniform float uTime;
+  uniform float uInside;
   uniform vec3 uKeyLightDir;
   uniform vec3 uRimLightDir;
   uniform sampler2D uFrostMap;
@@ -52,99 +53,78 @@ const GLASS_DOME_FRAG = /* glsl */ `
     float ndotv = clamp(dot(N, V), 0.0, 1.0);
     float oneMinusNdotV = 1.0 - ndotv;
 
-    // Dual-stage Fresnel for spherical glass curvature
-    float fresnelSoft = pow(oneMinusNdotV, 2.5);
-    float fresnelEdge = pow(oneMinusNdotV, 4.8);
+    // Rich ice-glass Fresnel
+    float fresnelSoft = pow(oneMinusNdotV, 2.2);
+    float fresnelRim = pow(oneMinusNdotV, 4.2);
 
-    // Seamless spherical lookup into pre-baked frost maps
+    // Spherical lookup into rich freezing frost & crystal map
     vec2 frostUv = vec2(
       atan(dir.z, dir.x) * 0.15915494 + 0.5,
       asin(clamp(dir.y, -1.0, 1.0)) * 0.31830988 + 0.5
     );
     vec3 frostSample = texture2D(uFrostMap, frostUv).rgb;
-    float frostVeins = frostSample.r; // Branching ice crystal dendrites
-    float fineDust   = frostSample.g; // Micro ice grain / frozen droplets
-    float fogCloud   = frostSample.b; // Ambient frost fog
+    float crystalDendrites = frostSample.r;
+    float microGrains      = frostSample.g;
+    float frozenMist       = frostSample.b;
 
-    // --- PROTECTED CLEAR VIEWPORT OVER THE ROULETTE WHEEL ---
-    // The roulette wheel sits in the front hemisphere centered around y ~ 0.22, x ~ 0.0, z > 0.
-    // We compute an elliptical distance from the wheel center in the front view:
+    // Protected clear viewport over the roulette wheel in front
     float frontView = max(0.0, dir.z);
-    vec2 wheelEyeOffset = vec2(dir.x * 1.35, (dir.y - 0.22) * 1.25);
+    vec2 wheelEyeOffset = vec2(dir.x * 1.30, (dir.y - 0.22) * 1.20);
     float distFromWheel = length(wheelEyeOffset);
-
-    // Clear viewing portal: 0 directly over the roulette, feathering out gracefully towards the edges
-    float wheelHole = smoothstep(0.34, 0.76, distFromWheel);
+    float wheelHole = smoothstep(0.38, 0.78, distFromWheel);
     float wheelClearance = mix(1.0, wheelHole, frontView);
+    float viewClarity = smoothstep(0.12, 0.78, oneMinusNdotV) * wheelClearance;
 
-    // Line-of-sight clarity: looking perpendicular through glass (ndotv high) stays clear
-    float viewClarity = smoothstep(0.16, 0.82, oneMinusNdotV) * wheelClearance;
+    // Genuinely freezing ice accumulation zones
+    float lowerRime = smoothstep(7.2, -0.6, vWorldPos.y + (crystalDendrites - 0.5) * 3.5);
+    float topCrown = smoothstep(0.48, 0.98, dir.y + (crystalDendrites - 0.5) * 0.25);
+    float contourRim = smoothstep(0.18, 0.92, oneMinusNdotV);
 
-    // --- GENUINE FREEZING ICE ACCUMULATION ZONES ---
-    // 1. Bottom rime frost creeping up organically from the collar above the ribbon
-    float baseFrostRise = smoothstep(6.5, -0.4, vWorldPos.y + (frostVeins - 0.5) * 4.2);
-    float bottomRime = baseFrostRise * (0.35 + 0.65 * frostVeins);
+    float rawIce = contourRim * 0.75 + lowerRime * 0.92 + topCrown * 0.65;
+    float iceCrust = clamp(rawIce * (0.35 + 0.65 * frozenMist) * viewClarity, 0.0, 1.0);
+    float needles = pow(crystalDendrites, 1.3) * smoothstep(0.08, 0.62, oneMinusNdotV) * wheelClearance * 0.82;
 
-    // 2. Crown frost settling along the top curvature of the dome
-    float crownFrost = smoothstep(0.55, 0.98, dir.y + (frostVeins - 0.5) * 0.30) * (0.42 + 0.58 * fogCloud);
+    // Sparkly sub-zero ice crystal shimmer
+    float sparkHash = hash21(floor(frostUv * vec2(420.0, 210.0)));
+    float isSpark = step(0.972, sparkHash);
+    float sparkPulse = pow(0.5 + 0.5 * sin(uTime * 3.8 + sparkHash * 68.0 + ndotv * 14.0), 3.5);
+    float iceSparkles = isSpark * sparkPulse * (iceCrust + needles) * 1.15;
 
-    // 3. Glacial perimeter frost rim hugging the dome contour
-    float perimeterFrost = smoothstep(0.22, 0.88, oneMinusNdotV) * (0.50 + 0.50 * frostVeins + 0.25 * fineDust);
-
-    // Composite ice frost density: rich freezing details at the edges, zero obstruction at the center
-    float rawFrost = (perimeterFrost * 0.72 + bottomRime * 0.88 + crownFrost * 0.52);
-    float frostDensity = clamp(rawFrost * (0.40 + 0.60 * fogCloud) * viewClarity, 0.0, 1.0);
-
-    // Intricate feathery crystal needles reaching inwards from the cold rim
-    float crystalNeedles = pow(frostVeins, 1.5) * smoothstep(0.12, 0.66, oneMinusNdotV) * wheelClearance * 0.65;
-
-    // Micro-sparkles: tiny frozen ice crystals glimmering in the cold light
-    float sparkHash = hash21(floor(frostUv * vec2(360.0, 180.0)));
-    float isSpark = step(0.978, sparkHash);
-    float sparkPulse = pow(0.5 + 0.5 * sin(uTime * 3.4 + sparkHash * 71.0 + ndotv * 12.0), 4.0);
-    float iceSparkle = isSpark * sparkPulse * (frostDensity + crystalNeedles) * 0.85;
-
-    // --- FROSTED DIFFUSE & MATTE LIGHT SCATTERING (NO HARSH PLASTIC SHINE) ---
+    // Icy diffuse and sparkling specular highlights
     float keyDiffuse = max(0.0, dot(N, uKeyLightDir));
-    vec3 frostDiffuse = vec3(0.92, 0.96, 1.0) * (0.64 + 0.36 * keyDiffuse);
+    vec3 frostDiffuse = vec3(0.90, 0.95, 1.0) * (0.60 + 0.40 * keyDiffuse);
 
-    // Very soft, diffused specular highlights across the frosted glass
     vec3 H1 = normalize(uKeyLightDir + V);
-    float specKey = pow(max(dot(N, H1), 0.0), 38.0) * 0.18 * (0.2 + 0.8 * fresnelSoft);
-
+    float specKey = pow(max(dot(N, H1), 0.0), 45.0) * 0.22;
     vec3 H2 = normalize(uRimLightDir + V);
-    float specRim = pow(max(dot(N, H2), 0.0), 32.0) * 0.12 * fresnelSoft;
+    float specRim = pow(max(dot(N, H2), 0.0), 35.0) * 0.16;
 
-    // Soft curved dome curvature highlights (signature double-arc reflection seen in reference)
-    vec3 R = reflect(-V, N);
-    float shoulderMask = smoothstep(0.72, 0.22, ndotv);
-    float studioArcA = smoothstep(0.40, 0.86, R.y) * smoothstep(0.24, 0.74, R.x) * shoulderMask;
-    float studioArcB = smoothstep(0.42, 0.88, R.y) * smoothstep(0.24, 0.74, -R.x) * shoulderMask;
-    float curvatureSheen = (studioArcA * 0.22 + studioArcB * 0.14) * (1.0 - frostDensity * 0.45);
+    // Deep sub-zero frosty palette
+    vec3 subZeroGlass = vec3(0.52, 0.70, 0.86);
+    vec3 thickFrostCol = vec3(0.92, 0.97, 1.0);
+    vec3 crystalEdge = vec3(0.80, 0.92, 1.0);
 
-    // --- CRISP ICY PALE SUB-ZERO PALETTE ---
-    vec3 coldGlassTint = vec3(0.60, 0.75, 0.88);
-    vec3 crispFrostCol = vec3(0.94, 0.97, 1.0);
-    vec3 glacialEdgeCol = vec3(0.84, 0.93, 1.0);
+    vec3 col = subZeroGlass * (0.12 + 0.88 * fresnelSoft);
+    col = mix(col, thickFrostCol * frostDiffuse, iceCrust);
+    col += crystalEdge * needles * 0.55;
+    col += vec3(0.96, 0.99, 1.0) * (specKey + specRim + iceSparkles);
 
-    vec3 col = coldGlassTint * (0.15 + 0.85 * fresnelSoft);
-    col = mix(col, crispFrostCol * frostDiffuse, frostDensity);
-    col += glacialEdgeCol * crystalNeedles * 0.42;
-    col += vec3(0.95, 0.98, 1.0) * (curvatureSheen + specKey + specRim + iceSparkle * 0.75);
-
-    // Final alpha: crystal clear in center (0.015), frosted and icy around contours
-    float baseGlassAlpha = 0.015;
     float alpha = clamp(
-      baseGlassAlpha +
-      fresnelSoft * 0.16 +
-      fresnelEdge * 0.20 +
-      frostDensity * 0.42 +
-      crystalNeedles * 0.28 +
-      curvatureSheen * 0.50 +
-      (specKey + specRim) * 0.30,
+      0.02 +
+      fresnelSoft * 0.22 +
+      fresnelRim * 0.28 +
+      iceCrust * 0.52 +
+      needles * 0.35 +
+      (specKey + specRim) * 0.35,
       0.0,
-      0.65
+      0.72
     );
+
+    if (uInside > 0.5) {
+      float insideFrost = clamp(iceCrust * 0.85 + needles * 0.9 + contourRim * 0.5, 0.0, 1.0);
+      col = mix(col, thickFrostCol * frostDiffuse, insideFrost * 0.70);
+      alpha = mix(alpha, 0.12 + insideFrost * 0.42 + fresnelSoft * 0.22, 0.86);
+    }
 
     gl_FragColor = vec4(col, alpha);
     #include <tonemapping_fragment>
@@ -392,26 +372,34 @@ function createSatinRibbonTexture(maxAnisotropy: number): THREE.CanvasTexture {
 
   // Rich crimson satin cross-gradient with subtly deeper woven selvedge edges
   const grad = ctx.createLinearGradient(0, 0, 0, canvas.height);
-  grad.addColorStop(0.0, '#68050e');
-  grad.addColorStop(0.06, '#a50a18');
-  grad.addColorStop(0.24, '#cf1124');
+  grad.addColorStop(0.0, '#54030a');
+  grad.addColorStop(0.08, '#920814');
+  grad.addColorStop(0.24, '#c70f20');
   grad.addColorStop(0.5, '#e0162b');
-  grad.addColorStop(0.76, '#cf1124');
-  grad.addColorStop(0.94, '#a50a18');
-  grad.addColorStop(1.0, '#68050e');
+  grad.addColorStop(0.76, '#c70f20');
+  grad.addColorStop(0.92, '#920814');
+  grad.addColorStop(1.0, '#54030a');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, canvas.width, canvas.height);
 
+  // Gold embroidered selvedge border lines along top & bottom edges
+  ctx.fillStyle = '#f59e0b';
+  ctx.fillRect(0, 0, canvas.width, 3);
+  ctx.fillRect(0, canvas.height - 3, canvas.width, 3);
+  ctx.fillStyle = '#fbbf24';
+  ctx.fillRect(0, 3, canvas.width, 1);
+  ctx.fillRect(0, canvas.height - 4, canvas.width, 1);
+
   // Subtle longitudinal silk weave threads
-  for (let y = 2; y < canvas.height; y += 2) {
-    const lum = (y * 17) % 11 === 0 ? 0.09 : 0.04;
-    ctx.fillStyle = y % 4 === 0 ? `rgba(255, 190, 195, ${lum})` : `rgba(60, 0, 8, ${lum})`;
+  for (let y = 4; y < canvas.height - 4; y += 2) {
+    const lum = (y * 17) % 11 === 0 ? 0.11 : 0.05;
+    ctx.fillStyle = y % 4 === 0 ? `rgba(255, 200, 205, ${lum})` : `rgba(45, 0, 5, ${lum})`;
     ctx.fillRect(0, y, canvas.width, 1);
   }
 
   // Fine transverse weft sheen
   for (let x = 0; x < canvas.width; x += 4) {
-    ctx.fillStyle = x % 8 === 0 ? 'rgba(255, 220, 225, 0.028)' : 'rgba(40, 0, 6, 0.025)';
+    ctx.fillStyle = x % 8 === 0 ? 'rgba(255, 220, 225, 0.035)' : 'rgba(30, 0, 4, 0.03)';
     ctx.fillRect(x, 0, 1, canvas.height);
   }
 
@@ -742,14 +730,14 @@ export function createSnowGlobeEnclosure(options: {
     : new THREE.MeshPhysicalMaterial({
         map: mahoganyTextures.map,
         bumpMap: mahoganyTextures.bumpMap,
-        bumpScale: 0.035,
+        bumpScale: 0.042,
         roughnessMap: mahoganyTextures.roughnessMap,
         color: 0xffffff,
-        roughness: 0.24,
+        roughness: 0.20,
         metalness: 0.04,
-        clearcoat: 1.0,
-        clearcoatRoughness: 0.065,
-        envMapIntensity: 1.75,
+        clearcoat: 1.15,
+        clearcoatRoughness: 0.045,
+        envMapIntensity: 1.95,
       });
   const darkWalnutTrimMat = isLow
     ? new THREE.MeshStandardMaterial({
@@ -764,13 +752,39 @@ export function createSnowGlobeEnclosure(options: {
         bumpMap: mahoganyTextures.bumpMap,
         bumpScale: 0.04,
         color: 0x8c5342,
-        roughness: 0.26,
+        roughness: 0.22,
         metalness: 0.05,
-        clearcoat: 0.92,
-        clearcoatRoughness: 0.09,
-        envMapIntensity: 1.45,
+        clearcoat: 1.05,
+        clearcoatRoughness: 0.055,
+        envMapIntensity: 1.55,
       });
-  materials.push(lacqueredMahoganyMat, darkWalnutTrimMat);
+  const mapleInlayMat = isLow
+    ? new THREE.MeshStandardMaterial({
+        color: 0xd4a373,
+        roughness: 0.28,
+        metalness: 0.02,
+      })
+    : new THREE.MeshPhysicalMaterial({
+        color: 0xd4a373,
+        roughness: 0.22,
+        metalness: 0.02,
+        clearcoat: 0.9,
+        clearcoatRoughness: 0.10,
+      });
+  materials.push(lacqueredMahoganyMat, darkWalnutTrimMat, mapleInlayMat);
+
+  const inlaySpecs = [
+    { r: 41.5, tube: 0.05, y: -14.18 },
+    { r: 43.8, tube: 0.055, y: -17.42 },
+  ];
+  for (const spec of inlaySpecs) {
+    const ringGeo = new THREE.TorusGeometry(spec.r, spec.tube, 8, radialSegs);
+    ringGeo.rotateX(Math.PI / 2);
+    geometries.push(ringGeo);
+    const ringMesh = new THREE.Mesh(ringGeo, mapleInlayMat);
+    ringMesh.position.y = spec.y;
+    group.add(ringMesh);
+  }
 
   // Smooth drum profile helper (graceful curved entasis from base plinth up to collar)
   const DRUM_Y_BOT = -14.8;
@@ -1134,6 +1148,17 @@ export function createSnowGlobeEnclosure(options: {
   knotMesh.position.set(0, -0.35, 40.35);
   ribbonGroup.add(knotMesh);
 
+  // Ornate Gold Brooch & Ruby Gemstone Medallion centered on the bow knot
+  const broochGeo = new THREE.TorusGeometry(0.52, 0.08, 12, 24);
+  const broochGemGeo = new THREE.OctahedronGeometry(0.26, 1);
+  geometries.push(broochGeo, broochGemGeo);
+  const broochMesh = new THREE.Mesh(broochGeo, brassMat);
+  broochMesh.position.set(0, -0.35, 41.68);
+  ribbonGroup.add(broochMesh);
+  const broochGemMesh = new THREE.Mesh(broochGemGeo, satinMat);
+  broochGemMesh.position.set(0, -0.35, 41.72);
+  ribbonGroup.add(broochGemMesh);
+
   // Helper: map cylindrical (theta, y, r) around globe center to 3D world vector
   const cylToVec = (theta: number, y: number, r: number) =>
     new THREE.Vector3(Math.sin(theta) * r, y, Math.cos(theta) * r);
@@ -1272,6 +1297,7 @@ export function createSnowGlobeEnclosure(options: {
   const glassMat = new THREE.ShaderMaterial({
     uniforms: {
       uTime: { value: 0 },
+      uInside: { value: 0 },
       uKeyLightDir: { value: new THREE.Vector3(16.5, 12.0, -14.5).normalize() },
       uRimLightDir: { value: new THREE.Vector3(-8.0, 6.5, -9.0).normalize() },
       uFrostMap: { value: frostTex },
@@ -1298,8 +1324,9 @@ export function createSnowGlobeEnclosure(options: {
     group,
     glassDome,
     setInsideView: (inside: boolean) => {
-      glassDome.visible = !inside;
-      glassMat.side = THREE.FrontSide;
+      glassDome.visible = true;
+      glassMat.side = inside ? THREE.DoubleSide : THREE.FrontSide;
+      glassMat.uniforms.uInside.value = inside ? 1.0 : 0.0;
     },
     update: (elapsedSeconds: number) => {
       glassMat.uniforms.uTime.value = elapsedSeconds;

@@ -15,6 +15,26 @@ class RoletaAudioEngine {
   private ambientMotifStep = 0;
   private windBuffer: AudioBuffer | null = null;
 
+  constructor() {
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+          if (this.ctx && this.ctx.state === 'running') {
+            void this.ctx.suspend();
+          }
+        } else {
+          if (this.ctx && this.ctx.state === 'suspended' && !this.muted && !this.musicMuted) {
+            void this.ctx.resume().then(() => {
+              if (this.ctx?.state === 'running' && !this.ambientRunning) {
+                this.startAmbient();
+              }
+            });
+          }
+        }
+      });
+    }
+  }
+
   private ensureContext(): AudioContext | null {
     if (this.muted || typeof window === 'undefined') return null;
     if (!this.ctx) {

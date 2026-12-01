@@ -282,6 +282,30 @@ export function createFirstPersonController(
     (splashGeo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
   };
 
+  const spawnTrailParticle = (point: THREE.Vector3) => {
+    const idx = splashCursor;
+    splashCursor = (splashCursor + 1) % SPLASH_COUNT;
+
+    splashPositions[idx * 3] = point.x + (Math.random() - 0.5) * 0.08;
+    splashPositions[idx * 3 + 1] = point.y + (Math.random() - 0.5) * 0.08;
+    splashPositions[idx * 3 + 2] = point.z + (Math.random() - 0.5) * 0.08;
+
+    splashVelocities[idx * 3] = (Math.random() - 0.5) * 0.3;
+    splashVelocities[idx * 3 + 1] = 0.1 + Math.random() * 0.3;
+    splashVelocities[idx * 3 + 2] = (Math.random() - 0.5) * 0.3;
+
+    splashColors[idx * 3] = 0.82;
+    splashColors[idx * 3 + 1] = 0.94;
+    splashColors[idx * 3 + 2] = 1.0;
+
+    const maxLife = 0.28;
+    splashLives[idx] = maxLife;
+    splashMaxLives[idx] = maxLife;
+
+    (splashGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    (splashGeo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
+  };
+
   // --- 4. Player Movement, Aim & Throw State ---
   let active = true;
   let yaw = 0;
@@ -344,9 +368,9 @@ export function createFirstPersonController(
     slot.pos.copy(_spawnPos);
     slot.prevPos.copy(_spawnPos);
 
-    // Ballistic launch velocity with subtle gravity-lead upward compensation
-    slot.vel.subVectors(_targetPos, _spawnPos).normalize().multiplyScalar(25.5);
-    slot.vel.y += 1.45;
+    // Ballistic launch velocity with subtle gravity-lead upward compensation (+30% speed)
+    slot.vel.subVectors(_targetPos, _spawnPos).normalize().multiplyScalar(33.0);
+    slot.vel.y += 1.15;
 
     slot.mesh.position.copy(slot.pos);
     slot.mesh.visible = true;
@@ -418,8 +442,8 @@ export function createFirstPersonController(
     }
   };
 
-  const RELEASE_TIME = 0.11;
-  const THROW_DURATION = 0.48;
+  const RELEASE_TIME = 0.06;
+  const THROW_DURATION = 0.24;
 
   return {
     setActive: (next: boolean) => {
@@ -610,9 +634,9 @@ export function createFirstPersonController(
             animPosZ = 0.15 * e;
             animRotX = 0.56 * e;
             animRotZ = -0.25 * e;
-          } else if (throwTimer < 0.25) {
+          } else if (throwTimer < 0.15) {
             // Snap throw forward toward crosshair
-            const p = (throwTimer - RELEASE_TIME) / (0.25 - RELEASE_TIME);
+            const p = (throwTimer - RELEASE_TIME) / (0.15 - RELEASE_TIME);
             const s = Math.sin(p * Math.PI * 0.5);
             animPosX = THREE.MathUtils.lerp(0.09, -0.14, s);
             animPosY = THREE.MathUtils.lerp(0.08, -0.06, s);
@@ -623,7 +647,7 @@ export function createFirstPersonController(
             heldScale = 0.001;
           } else if (throwTimer < THROW_DURATION) {
             // Follow-through & reload fresh snowball in mitten
-            const p = (throwTimer - 0.25) / (THROW_DURATION - 0.25);
+            const p = (throwTimer - 0.15) / (THROW_DURATION - 0.15);
             const r = 1 - Math.pow(1 - p, 3);
             animPosX = THREE.MathUtils.lerp(-0.14, 0, r);
             animPosY = THREE.MathUtils.lerp(-0.06, 0, r) - Math.sin(p * Math.PI) * 0.09;
@@ -668,6 +692,8 @@ export function createFirstPersonController(
         sb.mesh.position.copy(sb.pos);
         sb.mesh.rotation.x += 9 * dt;
         sb.mesh.rotation.z += 6 * dt;
+
+        spawnTrailParticle(sb.pos);
 
         // 0. Check Gift Box & Golden Ticket 3D hitboxes -> Dismiss/close reveal!
         const giftHit = testGiftSnowballHit?.(sb.prevPos, sb.pos, 0.11);
