@@ -81,8 +81,8 @@ interface SnowballProjectile {
 }
 
 const MAX_PROJECTILES = 8;
-const TRAIL_MAX_POINTS = 15;
-const TRAIL_LIFETIME = 0.18;
+const TRAIL_MAX_POINTS = 27;
+const TRAIL_LIFETIME = 0.27;
 const TRAIL_PUFF_COUNT = 280;
 const SPARKLE_COUNT = 110;
 const SPLASH_COUNT = 128;
@@ -264,7 +264,7 @@ export function createFirstPersonController(
           vec3 edgeColor = vec3(0.92, 0.97, 1.0);
           vec3 col = mix(edgeColor, coreColor, pow(widthFeather, 1.5)) * shimmer;
           
-          float alpha = widthFeather * lengthFade * 0.69;
+          float alpha = widthFeather * lengthFade * 0.78;
           if (alpha < 0.005) discard;
           gl_FragColor = vec4(col, alpha);
         }
@@ -640,7 +640,7 @@ export function createFirstPersonController(
         sb.trailHistory.push({ pos: sb.pos.clone(), time: elapsed });
       } else {
         const lastPt = sb.trailHistory[0];
-        if (lastPt.pos.distanceTo(sb.pos) >= 0.038) {
+        if (lastPt.pos.distanceTo(sb.pos) >= 0.03) {
           sb.trailHistory.unshift({ pos: sb.pos.clone(), time: elapsed });
         } else {
           lastPt.pos.copy(sb.pos);
@@ -691,9 +691,8 @@ export function createFirstPersonController(
       if (_side.lengthSq() < 0.0001) _side.copy(_camUp);
       else _side.normalize();
 
-      // Width profile: ~0.15m at head, expands slightly, then smooth taper to 0
-      const profile = (1.0 - uAge) * (0.84 + 0.36 * Math.sin(uAge * Math.PI));
-      const halfW = 0.088 * Math.max(0, profile);
+      const profile = (1.0 - uAge) * (0.75 + 0.25 * Math.sin(uAge * Math.PI));
+      const halfW = 0.147 * Math.max(0, profile);
 
       sb.ribbonPosAttr.setXYZ(
         j * 2,
@@ -1125,8 +1124,7 @@ export function createFirstPersonController(
         sb.mesh.rotation.x += 10.5 * dt;
         sb.mesh.rotation.z += 7.2 * dt;
 
-        // Continuous billowy powder snow mist and diamond star sparkles along the swept flight segment
-        spawnTrailAlongSegment(sb.prevPos, sb.pos);
+
 
         // 0. Check Gift Box & Golden Ticket 3D hitboxes -> Dismiss/close reveal!
         const giftHit = testGiftSnowballHit?.(sb.prevPos, sb.pos, 0.11);
