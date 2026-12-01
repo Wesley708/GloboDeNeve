@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <radialGradient id="sky" cx="42%" cy="32%" r="68%">
+      <stop offset="0%" stop-color="#195c78" />
+      <stop offset="55%" stop-color="#0d2f42" />
+      <stop offset="100%" stop-color="#071923" />
+    </radialGradient>
+    <linearGradient id="aurora" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.48" />
+      <stop offset="55%" stop-color="#22d3ee" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0" />
+    </linearGradient>
+    <linearGradient id="wood" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#451a0d" />
+      <stop offset="32%" stop-color="#7c3318" />
+      <stop offset="68%" stop-color="#612410" />
+      <stop offset="100%" stop-color="#3b1409" />
+    </linearGradient>
+    <linearGradient id="brass" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#b45309" />
+      <stop offset="38%" stop-color="#fde047" />
+      <stop offset="72%" stop-color="#f59e0b" />
+      <stop offset="100%" stop-color="#92400e" />
+    </linearGradient>
+    <clipPath id="domeClip">
+      <circle cx="32" cy="28" r="22.5" />
+    </clipPath>
+  </defs>
+
+  <!-- Mahogany Wood Pedestal -->
+  <path d="M13 54 C13 51.5 16 49.5 32 49.5 C48 49.5 51 51.5 51 54 L53 58 C53 59.8 49.5 61 32 61 C14.5 61 11 59.8 11 58 Z" fill="url(#wood)" stroke="#2b0d05" stroke-width="1.2" />
+  <rect x="16" y="45" width="32" height="6.5" rx="3" fill="url(#wood)" stroke="#2b0d05" stroke-width="1.1" />
+  <!-- Golden Brass Collar -->
+  <rect x="17" y="44.5" width="30" height="3.2" rx="1.6" fill="url(#brass)" />
+  <!-- Festive Ribbon Plaque Accent -->
+  <rect x="26.5" y="53" width="11" height="4" rx="1.4" fill="url(#brass)" />
+
+  <!-- Glass Sphere Background -->
+  <circle cx="32" cy="28" r="22.5" fill="url(#sky)" />
+
+  <!-- Inside the Dome -->
+  <g clip-path="url(#domeClip)">
+    <!-- Subtle Aurora Ribbon -->
+    <path d="M10 18 Q24 9 36 17 T56 12 L56 26 Q38 22 25 27 T10 24 Z" fill="url(#aurora)" />
+
+    <!-- Snow Ground Mound -->
+    <ellipse cx="32" cy="46.5" rx="23" ry="8.5" fill="#e2e8f0" />
+    <ellipse cx="32" cy="47.5" rx="22" ry="7.2" fill="#f8fafc" />
+
+    <!-- Pine Tree Silhouette -->
+    <polygon points="32,16 23.5,27.5 40.5,27.5" fill="#15803d" />
+    <polygon points="32,22 21.5,34.5 42.5,34.5" fill="#166534" />
+    <polygon points="32,28 19.5,41.5 44.5,41.5" fill="#14532d" />
+    <rect x="30" y="41" width="4" height="3.5" rx="0.8" fill="#5c2614" />
+
+    <!-- Tree Star & Ornaments -->
+    <polygon points="32,12 33.2,14.6 36,14.9 33.9,16.8 34.5,19.5 32,18 29.5,19.5 30.1,16.8 28,14.9 30.8,14.6" fill="#fde047" />
+    <circle cx="29" cy="29" r="1.4" fill="#ef4444" />
+    <circle cx="35.5" cy="32" r="1.4" fill="#fbbf24" />
+    <circle cx="26.5" cy="37" r="1.4" fill="#38bdf8" />
+    <circle cx="37.5" cy="38" r="1.4" fill="#ef4444" />
+
+    <!-- Falling Snowflakes -->
+    <circle cx="19" cy="20" r="1.7" fill="#ffffff" />
+    <circle cx="43" cy="18" r="1.6" fill="#ffffff" />
+    <circle cx="24" cy="13" r="1.2" fill="#e0f2fe" />
+    <circle cx="46" cy="28" r="1.8" fill="#ffffff" />
+    <circle cx="17" cy="31" r="1.5" fill="#ffffff" />
+    <circle cx="41" cy="35" r="1.3" fill="#e0f2fe" />
+    <circle cx="21" cy="39" r="1.2" fill="#ffffff" />
+    <circle cx="38" cy="22" r="1.1" fill="#ffffff" />
+  </g>
+
+  <!-- Glass Rim & Specular Highlight -->
+  <circle cx="32" cy="28" r="22.5" fill="none" stroke="#bae6fd" stroke-opacity="0.78" stroke-width="1.8" />
+  <path d="M16.5 21.5 A17 17 0 0 1 28 10.5" fill="none" stroke="#ffffff" stroke-opacity="0.72" stroke-width="2.4" stroke-linecap="round" />
+  <circle cx="15.2" cy="25.8" r="1.2" fill="#ffffff" fill-opacity="0.65" />
+</svg>

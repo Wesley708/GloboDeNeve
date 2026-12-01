@@ -1,0 +1,8 @@
+{
+  "name": "Roleta natalina ",
+  "description": "Globo de natal com roleta dentro",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
